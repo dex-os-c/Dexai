@@ -127,12 +127,25 @@ def write_splits(
     return len(train_docs), train_bytes, len(val_docs), val_bytes
 
 
-def download_audio_with_ytdlp(urls: Sequence[str], audio_dir: Path) -> List[Path]:
+def _cookie_args(cookies_file: Optional[Path]) -> List[str]:
+    if cookies_file is None:
+        return []
+    if not cookies_file.is_file():
+        raise FileNotFoundError(f"cookies file not found: {cookies_file}")
+    return ["--cookies", str(cookies_file)]
+
+
+def download_audio_with_ytdlp(
+    urls: Sequence[str],
+    audio_dir: Path,
+    cookies_file: Optional[Path] = None,
+) -> List[Path]:
     if shutil.which("yt-dlp") is None:
         raise RuntimeError("yt-dlp not found. Install with: pip install yt-dlp")
     audio_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         "yt-dlp",
+        *_cookie_args(cookies_file),
         "-f",
         "bestaudio/best",
         "--ignore-errors",
@@ -245,14 +258,18 @@ def load_urls(urls: Sequence[str], url_file: Optional[Path]) -> List[str]:
     return out
 
 
-def expand_urls_to_videos(urls: Sequence[str]) -> List[Tuple[str, str]]:
+def expand_urls_to_videos(
+    urls: Sequence[str],
+    cookies_file: Optional[Path] = None,
+) -> List[Tuple[str, str]]:
     if shutil.which("yt-dlp") is None:
         raise RuntimeError("yt-dlp not found. Install with: pip install yt-dlp")
+    cookie_opts = _cookie_args(cookies_file)
     entries: List[Tuple[str, str]] = []
     seen = set()
     for url in urls:
         res = subprocess.run(
-            ["yt-dlp", "--flat-playlist", "--ignore-errors", "--print", "%(id)s\t%(url)s", url],
+            ["yt-dlp", *cookie_opts, "--flat-playlist", "--ignore-errors", "--print", "%(id)s\t%(url)s", url],
             capture_output=True,
             text=True,
             check=False,
@@ -275,11 +292,16 @@ def expand_urls_to_videos(urls: Sequence[str]) -> List[Tuple[str, str]]:
     return entries
 
 
-def download_single_audio(vid_url: str, audio_dir: Path) -> Optional[Path]:
+def download_single_audio(
+    vid_url: str,
+    audio_dir: Path,
+    cookies_file: Optional[Path] = None,
+) -> Optional[Path]:
     audio_dir.mkdir(parents=True, exist_ok=True)
     before = {p.name for p in audio_dir.iterdir() if p.is_file()}
     cmd = [
         "yt-dlp",
+        *_cookie_args(cookies_file),
         "-f",
         "bestaudio/best",
         "--ignore-errors",
@@ -310,6 +332,7 @@ def transcribe_video_stream(
     batch_size: int,
     delete_audio: bool,
     max_videos: int,
+    cookies_file: Optional[Path] = None,
 ) -> List[str]:
     transcripts_dir.mkdir(parents=True, exist_ok=True)
     audio_dir.mkdir(parents=True, exist_ok=True)
@@ -351,7 +374,7 @@ def transcribe_video_stream(
                 continue
 
         print(f"[{idx}/{total}] Downloading {vid_url}...", flush=True)
-        audio_path = download_single_audio(vid_url, audio_dir)
+        audio_path = download_single_audio(vid_url, audio_dir, cookies_file=cookies_file)
         if audio_path is None:
             print(f"  skipped (no audio downloaded)", flush=True)
             continue
@@ -401,9 +424,12 @@ def transcribe_video_stream(
 def cmd_transcribe(args: argparse.Namespace) -> None:
     audio_dir = Path(args.audio_dir)
     transcripts_dir = Path(args.transcripts_dir) if args.transcripts_dir else Path("tamil_transcripts")
+    cookies_file = Path(args.cookies) if args.cookies else None
+    if cookies_file is not None:
+        _cookie_args(cookies_file)
     urls = load_urls(args.urls, Path(args.url_file) if args.url_file else None)
     if urls:
-        entries = expand_urls_to_videos(urls)
+        entries = expand_urls_to_videos(urls, cookies_file=cookies_file)
         print(f"Found {len(entries)} video(s) from provided URL(s).", flush=True)
         docs = transcribe_video_stream(
             entries,
@@ -418,6 +444,7 @@ def cmd_transcribe(args: argparse.Namespace) -> None:
             batch_size=args.batch_size,
             delete_audio=args.delete_audio,
             max_videos=args.max_videos,
+            cookies_file=cookies_file,
         )
     else:
         audio_files = sorted(
@@ -497,6 +524,7 @@ def main() -> None:
     tr = sub.add_parser("transcribe")
     tr.add_argument("--urls", nargs="*", default=[])
     tr.add_argument("--url-file", default=None)
+    tr.add_argument("--cookies", default=None)
     tr.add_argument("--audio-dir", default="tamil_audio")
     tr.add_argument("--transcripts-dir", default="tamil_transcripts")
     tr.add_argument("--out-dir", default="data_tamil")
