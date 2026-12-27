@@ -1202,6 +1202,120 @@ mod tests {
         assert_eq!(out.len(), 7);
     }
 
+    fn layernorm_f64(x: &[f64], gamma: &[f64], beta: &[f64], m: usize, d: usize) -> Vec<f64> {
+        let eps = 1e-5_f32 as f64;
+        let inv_d = 1.0 / (d as f64);
+        let mut out = vec![0.0f64; m * d];
+        for t in 0..m {
+            let xt = &x[t * d..(t + 1) * d];
+            let yt = &mut out[t * d..(t + 1) * d];
+            let mean: f64 = xt.iter().sum::<f64>() * inv_d;
+            let var: f64 = xt.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() * inv_d;
+            let rstd = 1.0 / (var + eps).sqrt();
+            for i in 0..d {
+                yt[i] = ((xt[i] - mean) * rstd) * gamma[i] + beta[i];
+            }
+        }
+        out
+    }
+
+    fn linear_f64(x: &[f64], w: &[f64], m: usize, n: usize, k: usize) -> Vec<f64> {
+        let mut y = vec![0.0f64; m * n];
+        for t in 0..m {
+            for o in 0..n {
+                let mut sum = 0.0f64;
+                for i in 0..k {
+                    sum += x[t * k + i] * w[o * k + i];
+                }
+                y[t * n + o] = sum;
+            }
+        }
+        y
+    }
+
+    fn eval_loss_f64(cfg: Config, layout: &ParamLayout, params: &[f64], tokens: &[u32], targets: &[u32]) -> f64 {
+        let t_len = tokens.len();
+        let d = cfg.d_model;
+        let h = cfg.n_heads;
+        let hs = cfg.head_dim();
+        let ff = cfg.d_ff;
+        let v = cfg.vocab_size;
+        let scale = 1.0 / (hs as f64).sqrt();
+
+        let wte = &params[layout.wte.clone()];
+        let wpe = &params[layout.wpe.clone()];
+        let mut x = vec![0.0f64; t_len * d];
+        for t in 0..t_len {
+            let tok = tokens[t] as usize;
+            for i in 0..d {
+                x[t * d + i] = wte[tok * d + i] + wpe[t * d + i];
+            }
+        }
+
+        let c = 0.797_884_56_f32 as f64;
+        let k_coeff = 0.044_715_f32 as f64;
+
+        for ll in &layout.layers {
+            let ln1 = layernorm_f64(&x, &params[ll.ln1_g.clone()], &params[ll.ln1_b.clone()], t_len, d);
+            let qkv = linear_f64(&ln1, &params[ll.wqkv.clone()], t_len, 3 * d, d);
+            let mut attn_out = vec![0.0f64; t_len * d];
+            for head in 0..h {
+                let off = head * hs;
+                for qt in 0..t_len {
+                    let mut scores = vec![0.0f64; qt + 1];
+                    let mut max_s = f64::NEG_INFINITY;
+                    for kt in 0..=qt {
+                        let mut s = 0.0f64;
+                        for i in 0..hs {
+                            s += qkv[qt * 3 * d + off + i] * qkv[kt * 3 * d + d + off + i];
+                        }
+                        s *= scale;
+                        scores[kt] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                    let mut sum_e = 0.0f64;
+                    for sc in &mut scores {
+                        *sc = (*sc - max_s).exp();
+                        sum_e += *sc;
+                    }
+                    for kt in 0..=qt {
+                        let p = scores[kt] / sum_e;
+                        for i in 0..hs {
+                            attn_out[qt * d + off + i] += p * qkv[kt * 3 * d + 2 * d + off + i];
+                        }
+                    }
+                }
+            }
+            let proj = linear_f64(&attn_out, &params[ll.wo.clone()], t_len, d, d);
+            let x_mid: Vec<f64> = x.iter().zip(proj.iter()).map(|(a, b)| a + b).collect();
+            let ln2 = layernorm_f64(&x_mid, &params[ll.ln2_g.clone()], &params[ll.ln2_b.clone()], t_len, d);
+            let fc = linear_f64(&ln2, &params[ll.w1.clone()], t_len, ff, d);
+            let act: Vec<f64> = fc
+                .iter()
+                .map(|&val| {
+                    let u = c * (val + k_coeff * val * val * val);
+                    0.5 * val * (1.0 + u.tanh())
+                })
+                .collect();
+            let mlp = linear_f64(&act, &params[ll.w2.clone()], t_len, d, ff);
+            x = x_mid.iter().zip(mlp.iter()).map(|(a, b)| a + b).collect();
+        }
+
+        let ln_f = layernorm_f64(&x, &params[layout.ln_f_g.clone()], &params[layout.ln_f_b.clone()], t_len, d);
+        let logits = linear_f64(&ln_f, wte, t_len, v, d);
+
+        let mut total_loss = 0.0f64;
+        for pos in 0..t_len {
+            let row = &logits[pos * v..(pos + 1) * v];
+            let max_v = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let sum_e: f64 = row.iter().map(|&val| (val - max_v).exp()).sum();
+            total_loss += (max_v + sum_e.ln()) - row[targets[pos] as usize];
+        }
+        total_loss / (t_len as f64)
+    }
+
     #[test]
     fn test_gradient_check_finite_difference() {
         let cfg = tiny_cfg();
@@ -1214,24 +1328,26 @@ mod tests {
         let _loss = dex.forward_backward(&tokens, &targets, &mut cache);
         let analytic = dex.grads.clone();
 
-        let eps = 1e-3f32;
-        let mut max_rel_err = 0.0f32;
-        let mut max_abs_err = 0.0f32;
+        let mut params_f64: Vec<f64> = dex.params.iter().map(|&w| w as f64).collect();
+        let eps = 1e-6_f64;
+        let mut max_rel_err = 0.0_f64;
+        let mut max_abs_err = 0.0_f64;
 
-        for i in 0..dex.params.len() {
-            let orig = dex.params[i];
+        for i in 0..params_f64.len() {
+            let orig = params_f64[i];
 
-            dex.params[i] = orig + eps;
-            let lp = dex.eval_loss(&tokens, &targets, &mut cache);
+            params_f64[i] = orig + eps;
+            let lp = eval_loss_f64(cfg, &dex.layout, &params_f64, &tokens, &targets);
 
-            dex.params[i] = orig - eps;
-            let lm = dex.eval_loss(&tokens, &targets, &mut cache);
+            params_f64[i] = orig - eps;
+            let lm = eval_loss_f64(cfg, &dex.layout, &params_f64, &tokens, &targets);
 
-            dex.params[i] = orig;
+            params_f64[i] = orig;
 
             let numeric = (lp - lm) / (2.0 * eps);
-            let diff = (analytic[i] - numeric).abs();
-            let denom = analytic[i].abs().max(numeric.abs()).max(1e-3);
+            let grad_a = analytic[i] as f64;
+            let diff = (grad_a - numeric).abs();
+            let denom = grad_a.abs().max(numeric.abs()).max(1e-3);
             let rel = diff / denom;
             if diff > max_abs_err {
                 max_abs_err = diff;
@@ -1240,15 +1356,13 @@ mod tests {
                 max_rel_err = rel;
             }
             assert!(
-                rel < 0.03 || diff < 2e-4,
-                "param {i} grad mismatch: analytic={} numeric={} diff={diff} rel={rel}",
-                analytic[i],
-                numeric
+                rel < 1e-4 && diff < 1e-5,
+                "param {i} grad mismatch: analytic={grad_a} numeric={numeric} diff={diff} rel={rel}"
             );
         }
         eprintln!(
-            "Checked {} params: max_abs_err={max_abs_err:.6}, max_rel_err={max_rel_err:.6}",
-            dex.params.len()
+            "Checked {} params (f32 analytic vs f64 fd): max_abs_err={max_abs_err:.6e}, max_rel_err={max_rel_err:.6e}",
+            params_f64.len()
         );
     }
 

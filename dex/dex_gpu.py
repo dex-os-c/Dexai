@@ -362,6 +362,7 @@ def sample_text(
     top_k: int,
     device: str,
     tokenizer: Optional[BPETokenizer] = None,
+    skip_special_tokens: bool = True,
 ) -> str:
     import torch
     import torch.nn.functional as F
@@ -390,7 +391,7 @@ def sample_text(
     model.train()
     ids = idx[0].tolist()
     if tokenizer is not None:
-        return tokenizer.decode(ids, skip_special_tokens=True)
+        return tokenizer.decode(ids, skip_special_tokens=skip_special_tokens)
     return bytes(i for i in ids if i < 256).decode("utf-8", errors="replace")
 
 
@@ -413,6 +414,16 @@ def cmd_tokenize(args: argparse.Namespace) -> None:
         add_eos=args.add_eos,
     )
     print(f"Encoded {args.data} -> {args.out} ({n:,} uint32 tokens, vocab_size={tok.vocab_size})")
+
+
+def _close_memmap(mm, temp_path: Optional[Path]) -> None:
+    if mm is not None and getattr(mm, "_mmap", None) is not None:
+        mm._mmap.close()
+    if temp_path is not None and temp_path.exists():
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
 
 
 def cmd_train(args: argparse.Namespace) -> None:
@@ -444,17 +455,31 @@ def cmd_train(args: argparse.Namespace) -> None:
     seq_len = resolve_seq_len(args.seq_len, cfg.max_seq_len)
     torch.manual_seed(args.seed + start_step)
 
-    data_mmap, temp_u32 = open_dataset_memmap(Path(args.data), tokenizer)
+    train_mmap, temp_train_u32 = open_dataset_memmap(Path(args.data), tokenizer)
+    val_mmap = None
+    temp_val_u32 = None
     try:
-        n_tokens = int(data_mmap.shape[0])
-        if n_tokens <= seq_len + 1:
-            raise ValueError(f"dataset too short ({n_tokens} tokens) for seq_len={seq_len}")
-
-        split = max(seq_len + 2, (n_tokens * 9) // 10)
-        if n_tokens - split > seq_len + 1:
-            train_lo, train_hi, val_lo, val_hi = 0, split, split, n_tokens
+        if args.val_data:
+            val_mmap, temp_val_u32 = open_dataset_memmap(Path(args.val_data), tokenizer)
+            train_src = train_mmap
+            val_src = val_mmap
+            train_lo, train_hi = 0, int(train_src.shape[0])
+            val_lo, val_hi = 0, int(val_src.shape[0])
+            if train_hi <= seq_len + 1:
+                raise ValueError(f"train dataset too short ({train_hi} tokens) for seq_len={seq_len}")
+            if val_hi <= seq_len + 1:
+                raise ValueError(f"val dataset too short ({val_hi} tokens) for seq_len={seq_len}")
         else:
-            train_lo, train_hi, val_lo, val_hi = 0, n_tokens, 0, n_tokens
+            train_src = train_mmap
+            val_src = train_mmap
+            n_tokens = int(train_mmap.shape[0])
+            if n_tokens <= seq_len + 1:
+                raise ValueError(f"dataset too short ({n_tokens} tokens) for seq_len={seq_len}")
+            split = max(seq_len + 2, (n_tokens * 9) // 10)
+            if n_tokens - split > seq_len + 1:
+                train_lo, train_hi, val_lo, val_hi = 0, split, split, n_tokens
+            else:
+                train_lo, train_hi, val_lo, val_hi = 0, n_tokens, 0, n_tokens
 
         decay = [p for _, p in model.named_parameters() if p.dim() >= 2]
         nodecay = [p for _, p in model.named_parameters() if p.dim() < 2]
@@ -471,18 +496,23 @@ def cmd_train(args: argparse.Namespace) -> None:
         amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
         scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
         total_steps = start_step + args.steps
+        sample_every = args.eval_every if args.sample_every is None else args.sample_every
 
         print("=== Dex Cloud GPU Trainer (DEXGPT02) ===")
         print(f"Device: {device} | AMP: {amp_dtype if use_amp else 'fp32'}")
         print(f"Config: L={cfg.n_layers} H={cfg.n_heads} D={cfg.d_model} FF={cfg.d_ff} V={cfg.vocab_size} T={cfg.max_seq_len}")
         print(f"Parameters: {cfg.param_count():,} ({cfg.param_count()/1e6:.3f}M)")
-        print(f"Dataset (memmap): {args.data} ({n_tokens:,} tokens; train={train_hi-train_lo:,}, val={val_hi-val_lo:,})")
-        print(f"Training: steps={start_step+1}..={total_steps} (+{args.steps}) batch={args.batch} seq_len={seq_len} grad_accum={args.grad_accum}")
+        val_label = args.val_data if args.val_data else "90/10 split"
+        print(f"Dataset (memmap): train={args.data} ({train_hi-train_lo:,} tokens) | val={val_label} ({val_hi-val_lo:,} tokens)")
+        print(
+            f"Training: steps={start_step+1}..={total_steps} (+{args.steps}) batch={args.batch} "
+            f"seq_len={seq_len} grad_accum={args.grad_accum} sample_every={sample_every}"
+        )
 
-        def get_batch(lo: int, hi: int):
+        def get_batch(src, lo: int, hi: int):
             starts = np.random.randint(lo, hi - seq_len - 1, size=args.batch)
-            x_np = np.stack([data_mmap[i:i + seq_len] for i in starts]).astype(np.int64, copy=False)
-            y_np = np.stack([data_mmap[i + 1:i + seq_len + 1] for i in starts]).astype(np.int64, copy=False)
+            x_np = np.stack([src[i:i + seq_len] for i in starts]).astype(np.int64, copy=False)
+            y_np = np.stack([src[i + 1:i + seq_len + 1] for i in starts]).astype(np.int64, copy=False)
             return torch.from_numpy(x_np).to(device), torch.from_numpy(y_np).to(device)
 
         @torch.no_grad()
@@ -490,7 +520,7 @@ def cmd_train(args: argparse.Namespace) -> None:
             model.eval()
             total = 0.0
             for _ in range(args.eval_batches):
-                x, y = get_batch(val_lo, val_hi)
+                x, y = get_batch(val_src, val_lo, val_hi)
                 with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
                     _, loss = model(x, y)
                 total += loss.item()
@@ -498,7 +528,7 @@ def cmd_train(args: argparse.Namespace) -> None:
             return total / args.eval_batches
 
         np.random.seed(args.seed + start_step)
-        print(f"step {start_step:4d} | val_loss={eval_loss():.4f} (random baseline ~ {math.log(cfg.vocab_size):.4f})")
+        print(f"step {start_step:4d} | val_loss={eval_loss():.4f} (random baseline ~ {math.log(cfg.vocab_size):.4f})", flush=True)
         t0 = time.time()
         out_path = Path(args.out)
 
@@ -511,7 +541,7 @@ def cmd_train(args: argparse.Namespace) -> None:
             optimizer.zero_grad(set_to_none=True)
             loss_acc = 0.0
             for _ in range(args.grad_accum):
-                x, y = get_batch(train_lo, train_hi)
+                x, y = get_batch(train_src, train_lo, train_hi)
                 with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
                     _, loss = model(x, y)
                     scaled = loss / args.grad_accum
@@ -526,13 +556,29 @@ def cmd_train(args: argparse.Namespace) -> None:
             ms = (time.time() - ts) * 1000.0
             tok_s = (args.batch * seq_len * args.grad_accum) / max(1e-6, ms / 1000.0)
             if step == start_step + 1 or step % args.eval_every == 0 or step == total_steps:
-                print(f"step {step:4d} | train_loss={loss_acc:.4f} | val_loss={eval_loss():.4f} | gnorm={gnorm:.3f} | lr={lr:.2e} | {ms:.0f}ms ({tok_s:.0f} tok/s)")
+                print(
+                    f"step {step:4d} | train_loss={loss_acc:.4f} | val_loss={eval_loss():.4f} | "
+                    f"gnorm={gnorm:.3f} | lr={lr:.2e} | {ms:.0f}ms ({tok_s:.0f} tok/s)",
+                    flush=True,
+                )
             elif step % max(1, args.eval_every // 5) == 0:
-                print(f"step {step:4d} | train_loss={loss_acc:.4f} | gnorm={gnorm:.3f} | lr={lr:.2e} | {ms:.0f}ms ({tok_s:.0f} tok/s)")
+                print(
+                    f"step {step:4d} | train_loss={loss_acc:.4f} | gnorm={gnorm:.3f} | "
+                    f"lr={lr:.2e} | {ms:.0f}ms ({tok_s:.0f} tok/s)",
+                    flush=True,
+                )
+
+            if args.gen_tokens > 0 and sample_every > 0 and step % sample_every == 0 and step < total_steps:
+                print(f"--- Dex sample (step {step}) ---", flush=True)
+                print(
+                    sample_text(model, args.prompt, args.gen_tokens, args.temp, args.top_k, device, tokenizer, skip_special_tokens=False),
+                    flush=True,
+                )
+                print("--------------------------------", flush=True)
 
             if args.save_every > 0 and step % args.save_every == 0 and step < total_steps:
                 save_dex_bin(model, out_path, step=step, optimizer=None if args.weights_only else optimizer)
-                print(f"Saved intermediate checkpoint to {out_path}")
+                print(f"Saved intermediate checkpoint to {out_path}", flush=True)
 
         print(f"Training finished in {time.time() - t0:.1f}s.")
         save_dex_bin(model, out_path, step=total_steps, optimizer=None if args.weights_only else optimizer)
@@ -542,18 +588,13 @@ def cmd_train(args: argparse.Namespace) -> None:
         )
 
         if args.gen_tokens > 0:
-            print("--- Dex sample ---")
-            print(sample_text(model, args.prompt, args.gen_tokens, args.temp, args.top_k, device, tokenizer))
-            print("------------------")
+            print(f"--- Dex sample (final step {total_steps}) ---")
+            print(sample_text(model, args.prompt, args.gen_tokens, args.temp, args.top_k, device, tokenizer, skip_special_tokens=False))
+            print("--------------------------------------")
     finally:
-        if getattr(data_mmap, "_mmap", None) is not None:
-            data_mmap._mmap.close()
-        del data_mmap
-        if temp_u32 is not None and temp_u32.exists():
-            try:
-                temp_u32.unlink()
-            except OSError:
-                pass
+        _close_memmap(val_mmap, temp_val_u32)
+        _close_memmap(train_mmap, temp_train_u32)
+        del val_mmap, train_mmap
 
 
 def cmd_generate(args: argparse.Namespace) -> None:
@@ -567,7 +608,7 @@ def cmd_generate(args: argparse.Namespace) -> None:
     if tokenizer is not None and tokenizer.vocab_size != model.cfg.vocab_size:
         raise ValueError(f"tokenizer vocab_size ({tokenizer.vocab_size}) != model vocab_size ({model.cfg.vocab_size})")
     print(f"Loaded {args.model} ({model.cfg.param_count()/1e6:.3f}M params, vocab={model.cfg.vocab_size}, step={step}) on {device}")
-    print(sample_text(model, args.prompt, args.tokens, args.temp, args.top_k, device, tokenizer))
+    print(sample_text(model, args.prompt, args.tokens, args.temp, args.top_k, device, tokenizer, skip_special_tokens=not args.show_specials))
 
 
 def main() -> None:
@@ -584,6 +625,7 @@ def main() -> None:
 
     tr = sub.add_parser("train")
     tr.add_argument("--data", required=True)
+    tr.add_argument("--val-data", default=None)
     tr.add_argument("--out", default="dex_10m.bin")
     tr.add_argument("--resume", default=None)
     tr.add_argument("--tokenizer", default=None)
@@ -605,10 +647,11 @@ def main() -> None:
     tr.add_argument("--max-grad-norm", type=float, default=1.0)
     tr.add_argument("--eval-every", type=int, default=50)
     tr.add_argument("--eval-batches", type=int, default=10)
+    tr.add_argument("--sample-every", type=int, default=None)
     tr.add_argument("--save-every", type=int, default=0)
     tr.add_argument("--weights-only", action="store_true")
     tr.add_argument("--gen-tokens", type=int, default=200)
-    tr.add_argument("--prompt", default="First Citizen:\n")
+    tr.add_argument("--prompt", default="Once upon a time")
     tr.add_argument("--temp", type=float, default=0.85)
     tr.add_argument("--top-k", type=int, default=24)
     tr.add_argument("--device", default="auto")
@@ -618,10 +661,11 @@ def main() -> None:
     gen = sub.add_parser("generate")
     gen.add_argument("--model", required=True)
     gen.add_argument("--tokenizer", default=None)
-    gen.add_argument("--prompt", default="First Citizen:\n")
+    gen.add_argument("--prompt", default="Once upon a time")
     gen.add_argument("--tokens", type=int, default=200)
     gen.add_argument("--temp", type=float, default=0.85)
     gen.add_argument("--top-k", type=int, default=24)
+    gen.add_argument("--show-specials", action="store_true")
     gen.add_argument("--device", default="auto")
 
     args = parser.parse_args()

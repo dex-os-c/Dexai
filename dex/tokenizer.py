@@ -1,7 +1,9 @@
 import argparse
 import heapq
 import json
+import re
 import struct
+import time
 import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -11,6 +13,9 @@ TOKENIZER_FORMAT = "dex-bpe-v1"
 DEFAULT_VOCAB_SIZE = 32_000
 DEFAULT_SPECIAL_TOKENS = ["<PAD>", "<BOS>", "<EOS>"]
 MAX_CHUNK_CACHE = 100_000
+_ASCII_PRETOK_RE = re.compile(
+    r" ?[A-Za-z]+| ?[0-9]+| ?_+| ?[^A-Za-z0-9_\s]+|\s+(?= \S)|\s+"
+)
 
 
 def _char_kind(ch: str) -> str:
@@ -30,6 +35,8 @@ def pretokenize(text: str) -> List[str]:
     n = len(text)
     if n == 0:
         return []
+    if text.isascii():
+        return _ASCII_PRETOK_RE.findall(text)
 
     kinds = [_char_kind(ch) for ch in text]
     chunks: List[str] = []
@@ -82,8 +89,16 @@ class BPETokenizer:
         self.vocab: List[bytes] = []
         self.special_to_id: dict[str, int] = {}
         self.id_to_special: dict[int, str] = {}
+        self._special_re: Optional[re.Pattern] = None
         self._chunk_cache: dict[bytes, List[int]] = {}
         self._reset_base()
+
+    def _compile_special_re(self) -> None:
+        if self.special_tokens:
+            ordered = sorted(self.special_tokens, key=len, reverse=True)
+            self._special_re = re.compile("(" + "|".join(re.escape(s) for s in ordered) + ")")
+        else:
+            self._special_re = None
 
     def _reset_base(self) -> None:
         self.merges = {}
@@ -99,10 +114,27 @@ class BPETokenizer:
             self.special_to_id[tok] = next_id
             self.id_to_special[next_id] = tok
             next_id += 1
+        self._compile_special_re()
+
+    def _split_specials(self, text: str) -> List[Tuple[bool, str]]:
+        if self._special_re is None or not text:
+            return [(False, text)] if text else []
+        parts = self._special_re.split(text)
+        out: List[Tuple[bool, str]] = []
+        for part in parts:
+            if not part:
+                continue
+            out.append((part in self.special_to_id, part))
+        return out
 
     @property
     def vocab_size(self) -> int:
         return len(self.vocab) + len(self.id_to_special)
+
+    def _update_word_counts(self, word_counts: Counter, text: str) -> None:
+        for is_special, seg in self._split_specials(text):
+            if not is_special:
+                word_counts.update(pretokenize(seg))
 
     def _train_from_word_counts(
         self,
@@ -212,7 +244,7 @@ class BPETokenizer:
     ) -> None:
         word_counts: Counter = Counter()
         for text in texts:
-            word_counts.update(pretokenize(text))
+            self._update_word_counts(word_counts, text)
         self._train_from_word_counts(word_counts, vocab_size, min_freq, progress_every)
 
     def train_files(
@@ -222,11 +254,14 @@ class BPETokenizer:
         min_freq: int = 2,
         progress_every: int = 0,
     ) -> None:
+        t0 = time.time()
         word_counts: Counter = Counter()
         for path in paths:
             with Path(path).open("r", encoding="utf-8") as f:
                 for line in f:
-                    word_counts.update(pretokenize(line))
+                    self._update_word_counts(word_counts, line)
+        if progress_every > 0:
+            print(f"counted {len(word_counts):,} unique chunks in {time.time() - t0:.1f}s")
         self._train_from_word_counts(word_counts, vocab_size, min_freq, progress_every)
 
     def _encode_chunk(self, chunk_bytes: bytes) -> List[int]:
@@ -263,8 +298,12 @@ class BPETokenizer:
         ids: List[int] = []
         if add_bos and "<BOS>" in self.special_to_id:
             ids.append(self.special_to_id["<BOS>"])
-        for chunk in pretokenize(text):
-            ids.extend(self._encode_chunk(chunk.encode("utf-8")))
+        for is_special, seg in self._split_specials(text):
+            if is_special:
+                ids.append(self.special_to_id[seg])
+            else:
+                for chunk in pretokenize(seg):
+                    ids.extend(self._encode_chunk(chunk.encode("utf-8")))
         if add_eos and "<EOS>" in self.special_to_id:
             ids.append(self.special_to_id["<EOS>"])
         return ids
@@ -346,6 +385,7 @@ class BPETokenizer:
             tok.special_to_id[name] = idx_int
             tok.id_to_special[idx_int] = name
 
+        tok._compile_special_re()
         tok._chunk_cache.clear()
         return tok
 
@@ -356,7 +396,7 @@ def main() -> None:
 
     tr = sub.add_parser("train")
     tr.add_argument("--data", nargs="+", required=True)
-    tr.add_argument("--out", default="dex_tok_32k.json")
+    tr.add_argument("--out", default="dex_tok_8k.json")
     tr.add_argument("--vocab-size", type=int, default=DEFAULT_VOCAB_SIZE)
     tr.add_argument("--min-freq", type=int, default=2)
     tr.add_argument("--progress-every", type=int, default=1000)
@@ -370,7 +410,7 @@ def main() -> None:
 
     chk = sub.add_parser("test")
     chk.add_argument("--tokenizer", required=True)
-    chk.add_argument("--text", default="வணக்கம் தமிழ்! नमस्ते हिंदी! Hello English!")
+    chk.add_argument("--text", default="Once upon a time.<EOS>\nவணக்கம் தமிழ்! नमस्ते हिंदी!")
 
     args = parser.parse_args()
     if args.cmd == "train":
@@ -386,7 +426,7 @@ def main() -> None:
     elif args.cmd == "test":
         tok = BPETokenizer.load(Path(args.tokenizer))
         ids = tok.encode(args.text)
-        decoded = tok.decode(ids)
+        decoded = tok.decode(ids, skip_special_tokens=False)
         assert decoded == args.text, f"round-trip mismatch: {decoded!r} != {args.text!r}"
         print(f"OK | vocab_size={tok.vocab_size} | tokens={len(ids)} | text={args.text!r}")
 

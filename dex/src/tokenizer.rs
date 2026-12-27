@@ -201,6 +201,47 @@ impl BpeTokenizer {
         })
     }
 
+    fn split_specials<'a>(&self, text: &'a str) -> Vec<(bool, &'a str)> {
+        if self.special_to_id.is_empty() || text.is_empty() {
+            return if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![(false, text)]
+            };
+        }
+        let mut specials: Vec<&str> = self.special_to_id.keys().map(String::as_str).collect();
+        specials.sort_by(|a, b| b.len().cmp(&a.len()));
+        let mut out = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < text.len() {
+            let mut next_hit: Option<(usize, &str)> = None;
+            for &sp in &specials {
+                if let Some(rel) = text[cursor..].find(sp) {
+                    let abs = cursor + rel;
+                    match next_hit {
+                        None => next_hit = Some((abs, sp)),
+                        Some((best, best_sp)) => {
+                            if abs < best || (abs == best && sp.len() > best_sp.len()) {
+                                next_hit = Some((abs, sp));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((pos, sp)) = next_hit {
+                if pos > cursor {
+                    out.push((false, &text[cursor..pos]));
+                }
+                out.push((true, &text[pos..pos + sp.len()]));
+                cursor = pos + sp.len();
+            } else {
+                out.push((false, &text[cursor..]));
+                break;
+            }
+        }
+        out
+    }
+
     pub fn encode(&self, text: &str, add_bos: bool, add_eos: bool) -> Vec<u32> {
         let mut ids = Vec::new();
         if add_bos {
@@ -208,8 +249,14 @@ impl BpeTokenizer {
                 ids.push(id);
             }
         }
-        for chunk in pretokenize(text) {
-            ids.extend(self.encode_chunk(chunk.as_bytes()));
+        for (is_special, seg) in self.split_specials(text) {
+            if is_special {
+                ids.push(self.special_to_id[seg]);
+            } else {
+                for chunk in pretokenize(seg) {
+                    ids.extend(self.encode_chunk(chunk.as_bytes()));
+                }
+            }
         }
         if add_eos {
             if let Some(&id) = self.special_to_id.get("<EOS>") {
@@ -503,5 +550,10 @@ mod tests {
         let sample = "cat தமிழ் மொழி नमस्ते दुनिया! 🔥\n";
         let ids = tok.encode(sample, true, true);
         assert_eq!(tok.decode(&ids, true), sample);
+
+        let with_eos = "Once upon a time.<EOS>\nNext story.<EOS>\n";
+        let eos_ids = tok.encode(with_eos, false, false);
+        assert_eq!(eos_ids.iter().filter(|&&id| id == 259).count(), 2);
+        assert_eq!(tok.decode(&eos_ids, false), with_eos);
     }
 }

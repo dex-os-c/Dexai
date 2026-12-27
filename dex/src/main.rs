@@ -86,6 +86,7 @@ fn is_token_file(path: &Path) -> bool {
 
 struct TrainArgs {
     data_path: PathBuf,
+    val_data_path: Option<PathBuf>,
     out_path: PathBuf,
     resume_path: Option<PathBuf>,
     tokenizer_path: Option<PathBuf>,
@@ -106,6 +107,7 @@ struct TrainArgs {
     max_grad_norm: f32,
     eval_every: usize,
     eval_batches: usize,
+    sample_every: Option<usize>,
     save_every: usize,
     weights_only: bool,
     gen_tokens: usize,
@@ -119,6 +121,7 @@ impl Default for TrainArgs {
     fn default() -> Self {
         Self {
             data_path: PathBuf::from("../Data/tinyshakespeare.txt"),
+            val_data_path: None,
             out_path: PathBuf::from("dex_10m.bin"),
             resume_path: None,
             tokenizer_path: None,
@@ -139,10 +142,11 @@ impl Default for TrainArgs {
             max_grad_norm: 1.0,
             eval_every: 10,
             eval_batches: 4,
+            sample_every: None,
             save_every: 0,
             weights_only: false,
             gen_tokens: 180,
-            prompt: String::from("First Citizen:\n"),
+            prompt: String::from("Once upon a time"),
             temp: 0.85,
             top_k: 24,
             seed: 1337,
@@ -229,9 +233,9 @@ fn encode_prompt(prompt: &str, tok: Option<&BpeTokenizer>) -> Vec<u32> {
     }
 }
 
-fn decode_output(ids: &[u32], tok: Option<&BpeTokenizer>) -> String {
+fn decode_output(ids: &[u32], tok: Option<&BpeTokenizer>, skip_special_tokens: bool) -> String {
     if let Some(t) = tok {
-        t.decode(ids, true)
+        t.decode(ids, skip_special_tokens)
     } else {
         let bytes: Vec<u8> = ids.iter().filter(|&&id| id < 256).map(|&id| id as u8).collect();
         String::from_utf8_lossy(&bytes).into_owned()
@@ -246,13 +250,14 @@ fn print_sample(
     temp: f32,
     top_k: usize,
     seed: u64,
+    skip_special_tokens: bool,
 ) {
     let mut rng = Rng::new(seed);
     let prompt_ids = encode_prompt(prompt, tok);
     let t0 = Instant::now();
     let out_ids = dex.generate(&prompt_ids, max_new_tokens, temp, top_k, &mut rng);
     let elapsed = t0.elapsed().as_secs_f32();
-    let text = decode_output(&out_ids, tok);
+    let text = decode_output(&out_ids, tok, skip_special_tokens);
     println!(
         "--- Dex sample ({max_new_tokens} new tokens in {elapsed:.2}s, temp={temp}, top_k={top_k}) ---"
     );
@@ -271,6 +276,7 @@ fn parse_train_args(args: &[String]) -> TrainArgs {
         };
         match args[i].as_str() {
             "--data" => cfg.data_path = PathBuf::from(next(&mut i)),
+            "--val-data" => cfg.val_data_path = Some(PathBuf::from(next(&mut i))),
             "--out" => cfg.out_path = PathBuf::from(next(&mut i)),
             "--resume" => cfg.resume_path = Some(PathBuf::from(next(&mut i))),
             "--tokenizer" => cfg.tokenizer_path = Some(PathBuf::from(next(&mut i))),
@@ -291,6 +297,7 @@ fn parse_train_args(args: &[String]) -> TrainArgs {
             "--max-grad-norm" => cfg.max_grad_norm = next(&mut i).parse().expect("invalid --max-grad-norm"),
             "--eval-every" => cfg.eval_every = next(&mut i).parse().expect("invalid --eval-every"),
             "--eval-batches" => cfg.eval_batches = next(&mut i).parse().expect("invalid --eval-batches"),
+            "--sample-every" => cfg.sample_every = Some(next(&mut i).parse().expect("invalid --sample-every")),
             "--save-every" => cfg.save_every = next(&mut i).parse().expect("invalid --save-every"),
             "--weights-only" => cfg.weights_only = true,
             "--gen-tokens" => cfg.gen_tokens = next(&mut i).parse().expect("invalid --gen-tokens"),
@@ -311,6 +318,25 @@ fn ensure_parent_dir(path: &Path) {
             fs::create_dir_all(parent)
                 .unwrap_or_else(|e| panic!("failed to create {}: {e}", parent.display()));
         }
+    }
+}
+
+fn open_stream_with_optional_tok(
+    path: &Path,
+    tok: Option<&BpeTokenizer>,
+    tag: &str,
+) -> (TokenStream, Option<PathBuf>) {
+    if is_token_file(path) {
+        (TokenStream::open(path, true), None)
+    } else if let Some(t) = tok {
+        let tmp = env::temp_dir().join(format!("dex_{tag}_tokens_{}.u32", std::process::id()));
+        let n = t
+            .encode_file_to_u32(path, &tmp, false, false)
+            .unwrap_or_else(|e| panic!("failed to tokenize {}: {e}", path.display()));
+        println!("Stream-tokenized {} -> {} ({n} tokens)", path.display(), tmp.display());
+        (TokenStream::open(&tmp, true), Some(tmp))
+    } else {
+        (TokenStream::open(path, false), None)
     }
 }
 
@@ -358,38 +384,47 @@ fn run_train(args: TrainArgs) {
     let cfg = dex.cfg;
     let seq_len = resolve_seq_len(args.seq_len, cfg.max_seq_len);
 
-    let mut temp_u32: Option<PathBuf> = None;
-    let (stream_path, use_u32) = if is_token_file(&args.data_path) {
-        (args.data_path.clone(), true)
-    } else if let Some(ref t) = tok {
-        let tmp = env::temp_dir().join(format!("dex_train_tokens_{}.u32", std::process::id()));
-        let n = t
-            .encode_file_to_u32(&args.data_path, &tmp, false, false)
-            .unwrap_or_else(|e| panic!("failed to tokenize {}: {e}", args.data_path.display()));
-        println!("Stream-tokenized {} -> {} ({n} tokens)", args.data_path.display(), tmp.display());
-        temp_u32 = Some(tmp.clone());
-        (tmp, true)
+    let (mut train_stream, temp_train_u32) =
+        open_stream_with_optional_tok(&args.data_path, tok.as_ref(), "train");
+    let (mut val_stream_opt, temp_val_u32) = if let Some(ref vp) = args.val_data_path {
+        let (vs, tmp) = open_stream_with_optional_tok(vp, tok.as_ref(), "val");
+        (Some(vs), tmp)
     } else {
-        (args.data_path.clone(), false)
+        (None, None)
     };
 
-    let mut stream = TokenStream::open(&stream_path, use_u32);
-    assert!(
-        stream.len > seq_len + 20,
-        "dataset too short ({} tokens) for seq_len={}",
-        stream.len,
-        seq_len
-    );
-
-    let split = ((stream.len * 9) / 10).max(seq_len + 2);
-    let (train_lo, train_hi, val_lo, val_hi) = if stream.len - split > seq_len + 1 {
-        (0, split, split, stream.len)
+    let (train_lo, train_hi, val_lo, val_hi) = if let Some(ref vs) = val_stream_opt {
+        assert!(
+            train_stream.len > seq_len + 1,
+            "train dataset too short ({} tokens) for seq_len={}",
+            train_stream.len,
+            seq_len
+        );
+        assert!(
+            vs.len > seq_len + 1,
+            "val dataset too short ({} tokens) for seq_len={}",
+            vs.len,
+            seq_len
+        );
+        (0, train_stream.len, 0, vs.len)
     } else {
-        (0, stream.len, 0, stream.len)
+        assert!(
+            train_stream.len > seq_len + 20,
+            "dataset too short ({} tokens) for seq_len={}",
+            train_stream.len,
+            seq_len
+        );
+        let split = ((train_stream.len * 9) / 10).max(seq_len + 2);
+        if train_stream.len - split > seq_len + 1 {
+            (0, split, split, train_stream.len)
+        } else {
+            (0, train_stream.len, 0, train_stream.len)
+        }
     };
 
     let ram_mb = (dex.num_params() as f64 * 16.0) / (1024.0 * 1024.0);
     let total_steps = start_step + args.steps;
+    let sample_every = args.sample_every.unwrap_or(args.eval_every);
 
     println!("=== Dex (Pure Rust) ===");
     println!(
@@ -409,15 +444,20 @@ fn run_train(args: TrainArgs) {
         ram_mb,
         num_threads()
     );
+    let val_label = args
+        .val_data_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "90/10 split".to_string());
     println!(
-        "Dataset: {} ({} tokens; train={}, val={})",
+        "Dataset: train={} ({} tokens) | val={} ({} tokens)",
         args.data_path.display(),
-        stream.len,
         train_hi - train_lo,
+        val_label,
         val_hi - val_lo
     );
     println!(
-        "Training: steps={}..={} (+{}) seq_len={} grad_accum={} tokens/step={} lr={:.2e}..{:.2e}",
+        "Training: steps={}..={} (+{}) seq_len={} grad_accum={} tokens/step={} lr={:.2e}..{:.2e} sample_every={}",
         start_step + 1,
         total_steps,
         args.steps,
@@ -425,7 +465,8 @@ fn run_train(args: TrainArgs) {
         args.grad_accum,
         seq_len * args.grad_accum,
         args.lr,
-        args.min_lr
+        args.min_lr,
+        sample_every
     );
 
     let mut cache = Cache::new(cfg, seq_len);
@@ -433,16 +474,10 @@ fn run_train(args: TrainArgs) {
     let mut rng = Rng::new(args.seed.wrapping_add(1).wrapping_add(start_step as u64));
     let train_span = train_hi - train_lo - seq_len - 1;
 
-    let init_val = eval_split(
-        &dex,
-        &mut stream,
-        val_lo,
-        val_hi,
-        &mut cache,
-        seq_len,
-        args.eval_batches,
-        &mut window,
-    );
+    let init_val = {
+        let vs = val_stream_opt.as_mut().unwrap_or(&mut train_stream);
+        eval_split(&dex, vs, val_lo, val_hi, &mut cache, seq_len, args.eval_batches, &mut window)
+    };
     println!(
         "step {:4} | val_loss={init_val:.4} (random baseline ~ {:.4})",
         start_step,
@@ -460,7 +495,7 @@ fn run_train(args: TrainArgs) {
         let mut step_loss = 0.0f32;
         for _ in 0..args.grad_accum {
             let start = train_lo + rng.gen_range_usize(train_span);
-            stream.read_window(start, seq_len + 1, &mut window);
+            train_stream.read_window(start, seq_len + 1, &mut window);
             let loss = dex.forward_backward(
                 &window[..seq_len],
                 &window[1..seq_len + 1],
@@ -489,16 +524,10 @@ fn run_train(args: TrainArgs) {
         let tok_s = (seq_len * args.grad_accum) as f32 / (step_ms / 1000.0).max(1e-6);
 
         if step == start_step + 1 || step % args.eval_every == 0 || step == total_steps {
-            let val_loss = eval_split(
-                &dex,
-                &mut stream,
-                val_lo,
-                val_hi,
-                &mut cache,
-                seq_len,
-                args.eval_batches,
-                &mut window,
-            );
+            let val_loss = {
+                let vs = val_stream_opt.as_mut().unwrap_or(&mut train_stream);
+                eval_split(&dex, vs, val_lo, val_hi, &mut cache, seq_len, args.eval_batches, &mut window)
+            };
             println!(
                 "step {:4} | train_loss={step_loss:.4} | val_loss={val_loss:.4} | gnorm={grad_norm:.3} | lr={lr:.2e} | {step_ms:.0}ms ({tok_s:.1} tok/s)",
                 step
@@ -507,6 +536,19 @@ fn run_train(args: TrainArgs) {
             println!(
                 "step {:4} | train_loss={step_loss:.4} | gnorm={grad_norm:.3} | lr={lr:.2e} | {step_ms:.0}ms ({tok_s:.1} tok/s)",
                 step
+            );
+        }
+
+        if args.gen_tokens > 0 && sample_every > 0 && step % sample_every == 0 && step < total_steps {
+            print_sample(
+                &dex,
+                tok.as_ref(),
+                &args.prompt,
+                args.gen_tokens,
+                args.temp,
+                args.top_k,
+                args.seed,
+                false,
             );
         }
 
@@ -532,7 +574,10 @@ fn run_train(args: TrainArgs) {
         !args.weights_only
     );
 
-    if let Some(tmp) = temp_u32 {
+    if let Some(tmp) = temp_val_u32 {
+        let _ = fs::remove_file(tmp);
+    }
+    if let Some(tmp) = temp_train_u32 {
         let _ = fs::remove_file(tmp);
     }
 
@@ -545,6 +590,7 @@ fn run_train(args: TrainArgs) {
             args.temp,
             args.top_k,
             args.seed,
+            false,
         );
     }
 }
@@ -552,11 +598,12 @@ fn run_train(args: TrainArgs) {
 fn run_generate(args: &[String]) {
     let mut model_path = PathBuf::from("dex_10m.bin");
     let mut tokenizer_path: Option<PathBuf> = None;
-    let mut prompt = String::from("First Citizen:\n");
+    let mut prompt = String::from("Once upon a time");
     let mut max_new_tokens = 200usize;
     let mut temp = 0.85f32;
     let mut top_k = 24usize;
     let mut seed = 42u64;
+    let mut show_specials = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -573,6 +620,7 @@ fn run_generate(args: &[String]) {
             "--temp" => temp = next(&mut i).parse().expect("invalid --temp"),
             "--top-k" => top_k = next(&mut i).parse().expect("invalid --top-k"),
             "--seed" => seed = next(&mut i).parse().expect("invalid --seed"),
+            "--show-specials" => show_specials = true,
             other => panic!("unknown flag: {other}"),
         }
         i += 1;
@@ -599,7 +647,7 @@ fn run_generate(args: &[String]) {
         dex.num_params() as f64 / 1e6,
         dex.cfg.vocab_size
     );
-    print_sample(&dex, tok.as_ref(), &prompt, max_new_tokens, temp, top_k, seed);
+    print_sample(&dex, tok.as_ref(), &prompt, max_new_tokens, temp, top_k, seed, !show_specials);
 }
 
 fn run_tokenize(args: &[String]) {
@@ -724,8 +772,22 @@ mod tests {
     #[test]
     fn test_build_config_uses_tokenizer_vocab_size() {
         let args = parse_train_args(&["--preset".to_string(), "10m".to_string()]);
-        let cfg = args.build_config(Some(32_000));
-        assert_eq!(cfg.vocab_size, 32_000);
-        assert_eq!(cfg.param_count(), 20_163_200);
+        let cfg = args.build_config(Some(8_000));
+        assert_eq!(cfg.vocab_size, 8_000);
+        assert_eq!(cfg.param_count(), 12_403_200);
+    }
+
+    #[test]
+    fn test_val_data_and_sample_every_flags() {
+        let args = parse_train_args(&[
+            "--data".to_string(),
+            "train.u32".to_string(),
+            "--val-data".to_string(),
+            "valid.u32".to_string(),
+            "--sample-every".to_string(),
+            "100".to_string(),
+        ]);
+        assert_eq!(args.val_data_path, Some(PathBuf::from("valid.u32")));
+        assert_eq!(args.sample_every, Some(100));
     }
 }
