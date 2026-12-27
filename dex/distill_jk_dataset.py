@@ -29,25 +29,21 @@ DEFAULT_SYSTEM_PROMPT = (
 
 DISTILL_SYSTEM = (
     "You convert noisy Tamil YouTube auto-caption transcripts into clean, natural "
-    "conversational Q&A training data in JSON format. Output ONLY a valid JSON array."
+    "conversational Q&A training data. Output ONLY JSON Lines (one JSON object per line), no markdown."
 )
 
-DISTILL_USER_TPL = """Below is a raw, unpunctuated Tamil YouTube auto-caption chunk from creator JK (@JK16377).
-It may contain spacing errors or minor speech-to-text typos.
+DISTILL_USER_TPL = """Below is a raw Tamil YouTube auto-caption chunk from creator JK (@JK16377).
+It may have spacing issues or small speech-to-text typos.
 
 Tasks:
-1. Understand what JK is actually saying (fix obvious spacing/typos from context; ignore garbled words).
-2. Create 3 short, natural, funny, casual chat Q&A pairs in JK's speaking style:
-   - Pair 1: Tamil user question -> natural Tamil answer (proper punctuation, 1-3 sentences).
-   - Pair 2: Tanglish user question (e.g., "enna machan...") -> natural casual Tamil or Tanglish answer (1-3 sentences).
-   - Pair 3: English user question -> natural Tamil/Tanglish answer in JK's vibe (1-3 sentences).
-3. Ground answers in the topic/jokes of the transcript. Do NOT copy ASR gibberish, timestamps, or robotic "#AI" phrases.
-4. Return ONLY a JSON array like:
-[
-  {{"user": "...", "assistant": "..."}},
-  {{"user": "...", "assistant": "..."}},
-  {{"user": "...", "assistant": "..."}}
-]
+1. Understand what JK is saying (ignore garbled words).
+2. Output EXACTLY 2 short, funny, casual chat Q&A pairs in JK's style (1-2 properly punctuated sentences each):
+   - Line 1: Tamil question -> natural Tamil answer.
+   - Line 2: Tanglish or English question -> natural Tamil or Tanglish answer in JK's vibe.
+3. Ground answers in the transcript topic. No robotic "#AI" text.
+4. Output ONLY 2 JSON lines, nothing else:
+{{"user": "...", "assistant": "..."}}
+{{"user": "...", "assistant": "..."}}
 
 Transcript chunk:
 \"\"\"
@@ -93,15 +89,31 @@ def _extract_json_array(text: str) -> List[dict]:
     for cand in candidates:
         lo = cand.find("[")
         hi = cand.rfind("]")
-        if lo < 0 or hi <= lo:
-            continue
-        blob = cand[lo : hi + 1]
-        try:
-            obj = json.loads(blob)
-            if isinstance(obj, list):
-                return [x for x in obj if isinstance(x, dict)]
-        except json.JSONDecodeError:
-            continue
+        if lo >= 0 and hi > lo:
+            try:
+                obj = json.loads(cand[lo : hi + 1])
+                if isinstance(obj, list):
+                    return [x for x in obj if isinstance(x, dict)]
+            except json.JSONDecodeError:
+                pass
+
+    decoder = json.JSONDecoder()
+    for cand in candidates:
+        found: List[dict] = []
+        pos = 0
+        while pos < len(cand):
+            brace = cand.find("{", pos)
+            if brace < 0:
+                break
+            try:
+                obj, end = decoder.raw_decode(cand, brace)
+                if isinstance(obj, dict) and "user" in obj and "assistant" in obj:
+                    found.append(obj)
+                pos = end
+            except json.JSONDecodeError:
+                pos = brace + 1
+        if found:
+            return found
     return []
 
 
@@ -304,7 +316,11 @@ def cmd_distill(args: argparse.Namespace) -> None:
                     chunk_kept += 1
                 if not items:
                     rejected_total += 1
-                fdone.write(f"{cid}\n")
+                    print(f"  [warn] chunk {cid}: no valid JSON extracted (raw={reply[:220]!r})", flush=True)
+                elif chunk_kept == 0:
+                    print(f"  [warn] chunk {cid}: parsed {len(items)} item(s) but all failed filter (sample={items[0]!r})", flush=True)
+                if chunk_kept > 0:
+                    fdone.write(f"{cid}\n")
 
             fout.flush()
             fdone.flush()
@@ -317,6 +333,10 @@ def cmd_distill(args: argparse.Namespace) -> None:
                 f"{rate:.1f} chunks/min | ETA {eta:.1f} min",
                 flush=True,
             )
+            if done_now >= 8 and kept_total == 0:
+                raise RuntimeError(
+                    f"Aborting early: 0 valid pairs kept after {done_now} chunks. Check preview/warnings above."
+                )
 
     del model
     gc.collect()
@@ -540,7 +560,7 @@ def main() -> None:
     ds.add_argument("--chunk-words", type=int, default=200)
     ds.add_argument("--max-chunks", type=int, default=200)
     ds.add_argument("--batch-size", type=int, default=4)
-    ds.add_argument("--max-new-tokens", type=int, default=512)
+    ds.add_argument("--max-new-tokens", type=int, default=768)
     ds.add_argument("--temperature", type=float, default=0.3)
     ds.add_argument("--seed", type=int, default=42)
     ds.add_argument("--overwrite", action="store_true")
