@@ -491,14 +491,24 @@ def transcribe_transformers(
     device = 0 if torch.cuda.is_available() else -1
     dtype = torch.float16 if torch.cuda.is_available() else torch.float32
     print(f"Loading transformers ASR pipeline model={model_name} device={device} dtype={dtype} batch_size={batch_size} beam_size={beam_size}", flush=True)
-    asr = pipeline(
-        "automatic-speech-recognition",
-        model=model_name,
-        chunk_length_s=30,
-        batch_size=batch_size,
-        device=device,
-        torch_dtype=dtype,
-    )
+    try:
+        asr = pipeline(
+            "automatic-speech-recognition",
+            model=model_name,
+            chunk_length_s=30,
+            batch_size=batch_size,
+            device=device,
+            dtype=dtype,
+        )
+    except TypeError:
+        asr = pipeline(
+            "automatic-speech-recognition",
+            model=model_name,
+            chunk_length_s=30,
+            batch_size=batch_size,
+            device=device,
+            torch_dtype=dtype,
+        )
     gen_kwargs = {
         "task": "transcribe",
         "num_beams": max(1, beam_size),
@@ -508,6 +518,12 @@ def transcribe_transformers(
     }
     if language != "auto":
         gen_kwargs["language"] = language
+        try:
+            asr.model.config.forced_decoder_ids = asr.tokenizer.get_decoder_prompt_ids(
+                language=language, task="transcribe"
+            )
+        except Exception:
+            pass
 
     printed_preview = False
     for idx, audio_path in enumerate(pending):
@@ -515,17 +531,19 @@ def transcribe_transformers(
         print(f"[{skipped + idx + 1}/{len(audio_files)}] Transcribing {audio_path.name}...", flush=True)
         try:
             audio_input = _decode_audio_ffmpeg(audio_path)
-            if not isinstance(audio_input, str):
-                inp = {"raw": audio_input, "sampling_rate": 16000}
-            else:
-                inp = audio_input
+
+            def make_inp():
+                if not isinstance(audio_input, str):
+                    return {"raw": audio_input, "sampling_rate": 16000}
+                return audio_input
+
             try:
-                result = asr(inp, generate_kwargs=gen_kwargs)
+                result = asr(make_inp(), generate_kwargs=gen_kwargs)
             except Exception as inner:
                 if "language" in gen_kwargs:
                     print(f"  retrying without language kwarg ({inner})", flush=True)
                     fallback_kwargs = {k: v for k, v in gen_kwargs.items() if k not in ("language", "task")}
-                    result = asr(inp, generate_kwargs=fallback_kwargs)
+                    result = asr(make_inp(), generate_kwargs=fallback_kwargs)
                 else:
                     raise
         except Exception as exc:
