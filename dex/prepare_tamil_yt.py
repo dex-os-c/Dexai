@@ -506,7 +506,7 @@ def main() -> None:
     tr.add_argument("--compute-type", default="float16")
     tr.add_argument("--language", default="ta")
     tr.add_argument("--beam-size", type=int, default=5)
-    tr.add_argument("--batch-size", type=int, default=8)
+    tr.add_argument("--batch-size", type=int, default=16)
     tr.add_argument("--max-videos", type=int, default=0)
     tr.add_argument("--delete-audio", action="store_true")
     tr.add_argument("--val-ratio", type=float, default=0.05)
