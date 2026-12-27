@@ -158,6 +158,76 @@ def download_audio_with_ytdlp(
     return sorted(p for p in audio_dir.iterdir() if p.is_file() and p.suffix.lower() in AUDIO_EXTS)
 
 
+def _decode_audio_ffmpeg(audio_path: Path, sample_rate: int = 16000):
+    import numpy as np
+
+    if shutil.which("ffmpeg") is None:
+        return str(audio_path)
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-threads",
+        "0",
+        "-i",
+        str(audio_path),
+        "-f",
+        "f32le",
+        "-ac",
+        "1",
+        "-acodec",
+        "pcm_f32le",
+        "-ar",
+        str(sample_rate),
+        "-",
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if proc.returncode != 0 or not proc.stdout:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()[-300:]
+        raise RuntimeError(f"ffmpeg failed on {audio_path.name}: {err}")
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
+
+
+def _make_fw_runner(model_name: str, device: str, compute_type: str, batch_size: int):
+    from faster_whisper import WhisperModel
+
+    print(
+        f"Loading faster-whisper model={model_name} device={device} "
+        f"compute_type={compute_type} batch_size={batch_size}",
+        flush=True,
+    )
+    model = WhisperModel(model_name, device=device, compute_type=compute_type)
+    batched = None
+    if batch_size > 1:
+        try:
+            from faster_whisper import BatchedInferencePipeline
+            batched = BatchedInferencePipeline(model=model)
+            print(f"Enabled BatchedInferencePipeline (batch_size={batch_size}).", flush=True)
+        except ImportError:
+            print("BatchedInferencePipeline unavailable; falling back to sequential transcribe.", flush=True)
+    return model, batched
+
+
+def _run_fw_one(model, batched, audio_input, language: str, beam_size: int, batch_size: int):
+    lang_arg = language if language != "auto" else None
+    if batched is not None:
+        segments, info = batched.transcribe(
+            audio_input,
+            language=lang_arg,
+            batch_size=batch_size,
+            beam_size=beam_size,
+        )
+    else:
+        segments, info = model.transcribe(
+            audio_input,
+            language=lang_arg,
+            beam_size=beam_size,
+            vad_filter=True,
+            condition_on_previous_text=True,
+        )
+    lines = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
+    return normalize_tamil_text("\n".join(lines)), info
+
+
 def transcribe_faster_whisper(
     audio_files: Sequence[Path],
     model_name: str,
@@ -165,40 +235,73 @@ def transcribe_faster_whisper(
     compute_type: str,
     language: str,
     beam_size: int,
+    batch_size: int,
     delete_audio: bool,
     transcripts_dir: Optional[Path] = None,
 ) -> List[str]:
-    from faster_whisper import WhisperModel
-
-    print(f"Loading faster-whisper model={model_name} device={device} compute_type={compute_type}", flush=True)
-    model = WhisperModel(model_name, device=device, compute_type=compute_type)
-    docs: List[str] = []
+    from concurrent.futures import ThreadPoolExecutor
+    import time
 
     if transcripts_dir is not None:
         transcripts_dir.mkdir(parents=True, exist_ok=True)
 
-    for idx, audio_path in enumerate(audio_files, start=1):
-        print(f"[{idx}/{len(audio_files)}] Transcribing {audio_path.name}...", flush=True)
-        segments, info = model.transcribe(
-            str(audio_path),
-            language=language if language != "auto" else None,
-            beam_size=beam_size,
-            vad_filter=True,
-            condition_on_previous_text=True,
-        )
-        lines = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
-        text = normalize_tamil_text("\n".join(lines))
-        if text:
-            docs.append(text)
-            if transcripts_dir is not None:
-                (transcripts_dir / f"{audio_path.stem}.txt").write_text(text + "\n", encoding="utf-8")
-        print(f"  done ({info.language}, {info.duration:.0f}s audio, {len(text)} chars)", flush=True)
-        if delete_audio:
-            try:
-                audio_path.unlink()
-            except OSError:
-                pass
+    docs: List[str] = []
+    pending: List[Path] = []
+    skipped = 0
+    for audio_path in audio_files:
+        if transcripts_dir is not None:
+            out_txt = transcripts_dir / f"{audio_path.stem}.txt"
+            if out_txt.exists() and out_txt.stat().st_size > 0:
+                docs.append(out_txt.read_text(encoding="utf-8", errors="replace"))
+                skipped += 1
+                continue
+        pending.append(audio_path)
 
+    if skipped:
+        print(f"Resuming: skipped {skipped} already-transcribed video(s).", flush=True)
+    if not pending:
+        return docs
+
+    model, batched = _make_fw_runner(model_name, device, compute_type, batch_size)
+    t_all = time.time()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        next_fut = pool.submit(_decode_audio_ffmpeg, pending[0])
+        for idx, audio_path in enumerate(pending):
+            cur_fut = next_fut
+            if idx + 1 < len(pending):
+                next_fut = pool.submit(_decode_audio_ffmpeg, pending[idx + 1])
+            else:
+                next_fut = None
+
+            t0 = time.time()
+            print(f"[{skipped + idx + 1}/{len(audio_files)}] Transcribing {audio_path.name}...", flush=True)
+            try:
+                audio_input = cur_fut.result()
+                text, info = _run_fw_one(model, batched, audio_input, language, beam_size, batch_size)
+            except Exception as exc:
+                print(f"  skipped (error: {exc})", flush=True)
+                continue
+            finally:
+                cur_fut = None
+
+            if text:
+                docs.append(text)
+                if transcripts_dir is not None:
+                    (transcripts_dir / f"{audio_path.stem}.txt").write_text(text + "\n", encoding="utf-8")
+            dt = time.time() - t0
+            speed = info.duration / max(dt, 1e-4)
+            print(
+                f"  done ({info.language}, {info.duration:.0f}s audio in {dt:.1f}s = {speed:.1f}x realtime, {len(text)} chars)",
+                flush=True,
+            )
+            if delete_audio:
+                try:
+                    audio_path.unlink()
+                except OSError:
+                    pass
+
+    print(f"Batch finished in {(time.time() - t_all)/60:.1f} min ({len(docs)} transcripts total).", flush=True)
     return docs
 
 
@@ -338,15 +441,14 @@ def transcribe_video_stream(
     audio_dir.mkdir(parents=True, exist_ok=True)
 
     fw_model = None
+    fw_batched = None
     tf_asr = None
     gen_kwargs = {"language": language, "task": "transcribe"} if language != "auto" else {"task": "transcribe"}
 
     def ensure_model():
-        nonlocal fw_model, tf_asr
+        nonlocal fw_model, fw_batched, tf_asr
         if backend == "faster-whisper" and fw_model is None:
-            from faster_whisper import WhisperModel
-            print(f"Loading faster-whisper model={model_name} device={device} compute_type={compute_type}", flush=True)
-            fw_model = WhisperModel(model_name, device=device, compute_type=compute_type)
+            fw_model, fw_batched = _make_fw_runner(model_name, device, compute_type, batch_size)
         elif backend == "transformers" and tf_asr is None:
             import torch
             from transformers import pipeline
@@ -392,16 +494,13 @@ def transcribe_video_stream(
         ensure_model()
         print(f"[{idx}/{total}] Transcribing {audio_path.name}...", flush=True)
         if backend == "faster-whisper":
-            segments, info = fw_model.transcribe(
-                str(audio_path),
-                language=language if language != "auto" else None,
-                beam_size=beam_size,
-                vad_filter=True,
-                condition_on_previous_text=True,
-            )
-            lines = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
-            text = normalize_tamil_text("\n".join(lines))
-            print(f"  done ({info.language}, {info.duration:.0f}s, {len(text)} chars)", flush=True)
+            try:
+                audio_input = _decode_audio_ffmpeg(audio_path)
+                text, info = _run_fw_one(fw_model, fw_batched, audio_input, language, beam_size, batch_size)
+                print(f"  done ({info.language}, {info.duration:.0f}s, {len(text)} chars)", flush=True)
+            except Exception as exc:
+                print(f"  skipped (error: {exc})", flush=True)
+                text = ""
         else:
             result = tf_asr(str(audio_path), generate_kwargs=gen_kwargs)
             text = normalize_tamil_text(result.get("text", ""))
@@ -462,6 +561,7 @@ def cmd_transcribe(args: argparse.Namespace) -> None:
                 compute_type=args.compute_type,
                 language=args.language,
                 beam_size=args.beam_size,
+                batch_size=args.batch_size,
                 delete_audio=args.delete_audio,
                 transcripts_dir=transcripts_dir,
             )
