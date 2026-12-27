@@ -375,7 +375,7 @@ pub fn softmax_inplace(x: &mut [f32]) {
 pub fn cross_entropy_loss_and_grad(
     dlogits: &mut [f32],
     logits: &[f32],
-    targets: &[u8],
+    targets: &[u32],
     t: usize,
     v: usize,
 ) -> f32 {
@@ -386,6 +386,7 @@ pub fn cross_entropy_loss_and_grad(
         let row = &logits[pos * v..(pos + 1) * v];
         let drow = &mut dlogits[pos * v..(pos + 1) * v];
         let target = targets[pos] as usize;
+        assert!(target < v, "target token ID {target} out of range for vocab_size={v}");
 
         let mut max_v = f32::NEG_INFINITY;
         for &val in row {
@@ -410,12 +411,13 @@ pub fn cross_entropy_loss_and_grad(
     total_loss * inv_t
 }
 
-pub fn cross_entropy_loss(logits: &[f32], targets: &[u8], t: usize, v: usize) -> f32 {
+pub fn cross_entropy_loss(logits: &[f32], targets: &[u32], t: usize, v: usize) -> f32 {
     let inv_t = 1.0 / (t as f32);
     let mut total_loss = 0.0f32;
     for pos in 0..t {
         let row = &logits[pos * v..(pos + 1) * v];
         let target = targets[pos] as usize;
+        assert!(target < v, "target token ID {target} out of range for vocab_size={v}");
         let mut max_v = f32::NEG_INFINITY;
         for &val in row {
             if val > max_v {

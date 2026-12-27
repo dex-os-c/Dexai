@@ -1,4 +1,6 @@
 __pycache__/
 *.pyc
 *.bin
+*.u32
+target/
 dex/.cargo/config.toml

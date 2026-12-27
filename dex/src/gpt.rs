@@ -8,7 +8,9 @@ use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::Path;
 
-const CHECKPOINT_MAGIC: &[u8; 8] = b"DEXGPT01";
+const CHECKPOINT_MAGIC_V2: &[u8; 8] = b"DEXGPT02";
+const CHECKPOINT_MAGIC_V1: &[u8; 8] = b"DEXGPT01";
+const FLAG_HAS_OPTIMIZER: u64 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -95,7 +97,7 @@ impl Config {
     }
 
     pub fn validate(&self) {
-        assert!(self.vocab_size > 0 && self.vocab_size <= 256, "byte-level vocab must be 1..=256");
+        assert!(self.vocab_size > 0, "vocab_size must be > 0");
         assert!(self.max_seq_len > 0, "max_seq_len must be > 0");
         assert!(self.n_layers > 0, "n_layers must be > 0");
         assert!(self.n_heads > 0, "n_heads must be > 0");
@@ -297,9 +299,9 @@ impl KvCache {
 }
 
 pub struct AdamW {
-    m: Vec<f32>,
-    v: Vec<f32>,
-    step: usize,
+    pub m: Vec<f32>,
+    pub v: Vec<f32>,
+    pub step: usize,
 }
 
 impl AdamW {
@@ -309,6 +311,11 @@ impl AdamW {
             v: vec![0.0; num_params],
             step: 0,
         }
+    }
+
+    pub fn from_state(m: Vec<f32>, v: Vec<f32>, step: usize) -> Self {
+        assert_eq!(m.len(), v.len());
+        Self { m, v, step }
     }
 
     pub fn step(
@@ -419,7 +426,7 @@ impl Dex {
         self.grads.fill(0.0);
     }
 
-    pub fn forward(&self, tokens: &[u8], cache: &mut Cache) {
+    pub fn forward(&self, tokens: &[u32], cache: &mut Cache) {
         let t_len = tokens.len();
         assert_eq!(t_len, cache.seq_len);
         assert!(t_len > 0 && t_len <= self.cfg.max_seq_len);
@@ -437,6 +444,7 @@ impl Dex {
             let x0 = &mut cache.x[0];
             for t in 0..t_len {
                 let tok = tokens[t] as usize;
+                assert!(tok < v, "token ID {tok} out of range for vocab_size={v}");
                 let te = &wte[tok * d..(tok + 1) * d];
                 let pe = &wpe[t * d..(t + 1) * d];
                 let dst = &mut x0[t * d..(t + 1) * d];
@@ -548,7 +556,7 @@ impl Dex {
         matmul_nt(&mut cache.logits, &cache.ln_f_out, wte, t_len, v, d);
     }
 
-    pub fn forward_backward(&mut self, tokens: &[u8], targets: &[u8], cache: &mut Cache) -> f32 {
+    pub fn forward_backward(&mut self, tokens: &[u32], targets: &[u32], cache: &mut Cache) -> f32 {
         let t_len = tokens.len();
         assert_eq!(t_len, targets.len());
 
@@ -795,12 +803,12 @@ impl Dex {
         loss
     }
 
-    pub fn eval_loss(&self, tokens: &[u8], targets: &[u8], cache: &mut Cache) -> f32 {
+    pub fn eval_loss(&self, tokens: &[u32], targets: &[u32], cache: &mut Cache) -> f32 {
         self.forward(tokens, cache);
         cross_entropy_loss(&cache.logits, targets, tokens.len(), self.cfg.vocab_size)
     }
 
-    pub fn forward_token<'a>(&self, token: u8, kv: &'a mut KvCache) -> &'a [f32] {
+    pub fn forward_token<'a>(&self, token: u32, kv: &'a mut KvCache) -> &'a [f32] {
         let pos = kv.pos;
         assert!(pos < self.cfg.max_seq_len);
         let d = self.cfg.d_model;
@@ -813,6 +821,7 @@ impl Dex {
         let wte = &self.params[self.layout.wte.clone()];
         let wpe = &self.params[self.layout.wpe.clone()];
         let tok = token as usize;
+        assert!(tok < v, "token ID {tok} out of range for vocab_size={v}");
         for i in 0..d {
             kv.x[i] = wte[tok * d + i] + wpe[pos * d + i];
         }
@@ -923,15 +932,15 @@ impl Dex {
 
     pub fn generate(
         &self,
-        prompt: &[u8],
+        prompt: &[u32],
         max_new_tokens: usize,
         temperature: f32,
         top_k: usize,
         rng: &mut Rng,
-    ) -> Vec<u8> {
+    ) -> Vec<u32> {
         let mut out = prompt.to_vec();
         if out.is_empty() {
-            out.push(b'\n');
+            out.push(b'\n' as u32);
         }
         let mut kv = KvCache::new(self.cfg);
         let mut last_logits = vec![0.0f32; self.cfg.vocab_size];
@@ -958,53 +967,86 @@ impl Dex {
         out
     }
 
-    pub fn save(&self, path: &Path) -> io::Result<()> {
+    pub fn save(&self, path: &Path, opt: Option<&AdamW>) -> io::Result<()> {
         let mut file = File::create(path)?;
-        file.write_all(CHECKPOINT_MAGIC)?;
+        file.write_all(CHECKPOINT_MAGIC_V2)?;
+        let step = opt.map_or(0, |o| o.step) as u64;
+        let flags = if opt.is_some() { FLAG_HAS_OPTIMIZER } else { 0 };
         for val in [
-            self.cfg.vocab_size,
-            self.cfg.max_seq_len,
-            self.cfg.n_layers,
-            self.cfg.n_heads,
-            self.cfg.d_model,
-            self.cfg.d_ff,
-            self.params.len(),
+            self.cfg.vocab_size as u64,
+            self.cfg.max_seq_len as u64,
+            self.cfg.n_layers as u64,
+            self.cfg.n_heads as u64,
+            self.cfg.d_model as u64,
+            self.cfg.d_ff as u64,
+            self.params.len() as u64,
+            step,
+            flags,
         ] {
-            file.write_all(&(val as u64).to_le_bytes())?;
+            file.write_all(&val.to_le_bytes())?;
         }
-        let mut bytes = Vec::with_capacity(self.params.len() * 4);
-        for &w in &self.params {
-            bytes.extend_from_slice(&w.to_le_bytes());
+        write_f32_slice(&mut file, &self.params)?;
+        if let Some(o) = opt {
+            assert_eq!(o.m.len(), self.params.len());
+            assert_eq!(o.v.len(), self.params.len());
+            write_f32_slice(&mut file, &o.m)?;
+            write_f32_slice(&mut file, &o.v)?;
         }
-        file.write_all(&bytes)?;
         Ok(())
     }
 
-    pub fn load(path: &Path) -> io::Result<Self> {
+    pub fn load(path: &Path) -> io::Result<(Self, Option<AdamW>, usize)> {
         let mut file = File::open(path)?;
         let mut magic = [0u8; 8];
         file.read_exact(&mut magic)?;
-        if &magic != CHECKPOINT_MAGIC {
+        let (cfg, n_params, step, flags) = if &magic == CHECKPOINT_MAGIC_V2 {
+            let mut header = [0u64; 9];
+            for h in &mut header {
+                let mut buf = [0u8; 8];
+                file.read_exact(&mut buf)?;
+                *h = u64::from_le_bytes(buf);
+            }
+            (
+                Config {
+                    vocab_size: header[0] as usize,
+                    max_seq_len: header[1] as usize,
+                    n_layers: header[2] as usize,
+                    n_heads: header[3] as usize,
+                    d_model: header[4] as usize,
+                    d_ff: header[5] as usize,
+                },
+                header[6] as usize,
+                header[7] as usize,
+                header[8],
+            )
+        } else if &magic == CHECKPOINT_MAGIC_V1 {
+            let mut header = [0u64; 7];
+            for h in &mut header {
+                let mut buf = [0u8; 8];
+                file.read_exact(&mut buf)?;
+                *h = u64::from_le_bytes(buf);
+            }
+            (
+                Config {
+                    vocab_size: header[0] as usize,
+                    max_seq_len: header[1] as usize,
+                    n_layers: header[2] as usize,
+                    n_heads: header[3] as usize,
+                    d_model: header[4] as usize,
+                    d_ff: header[5] as usize,
+                },
+                header[6] as usize,
+                0usize,
+                0u64,
+            )
+        } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid checkpoint magic header",
             ));
-        }
-        let mut header = [0u64; 7];
-        for h in &mut header {
-            let mut buf = [0u8; 8];
-            file.read_exact(&mut buf)?;
-            *h = u64::from_le_bytes(buf);
-        }
-        let cfg = Config {
-            vocab_size: header[0] as usize,
-            max_seq_len: header[1] as usize,
-            n_layers: header[2] as usize,
-            n_heads: header[3] as usize,
-            d_model: header[4] as usize,
-            d_ff: header[5] as usize,
         };
-        let n_params = header[6] as usize;
+
+        cfg.validate();
         let layout = ParamLayout::build(cfg);
         if layout.total != n_params {
             return Err(io::Error::new(
@@ -1012,19 +1054,55 @@ impl Dex {
                 "checkpoint param count mismatch",
             ));
         }
-        let mut raw = vec![0u8; n_params * 4];
-        file.read_exact(&mut raw)?;
-        let mut params = Vec::with_capacity(n_params);
-        for chunk in raw.chunks_exact(4) {
-            params.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        Ok(Self {
-            cfg,
-            layout,
-            params,
-            grads: vec![0.0f32; n_params],
-        })
+
+        let params = read_f32_vec(&mut file, n_params)?;
+        let opt = if (flags & FLAG_HAS_OPTIMIZER) != 0 {
+            let m = read_f32_vec(&mut file, n_params)?;
+            let v = read_f32_vec(&mut file, n_params)?;
+            Some(AdamW::from_state(m, v, step))
+        } else {
+            None
+        };
+
+        Ok((
+            Self {
+                cfg,
+                layout,
+                params,
+                grads: vec![0.0f32; n_params],
+            },
+            opt,
+            step,
+        ))
     }
+}
+
+fn write_f32_slice(file: &mut File, data: &[f32]) -> io::Result<()> {
+    let mut bytes = Vec::with_capacity(data.len().min(65_536) * 4);
+    for chunk in data.chunks(65_536) {
+        bytes.clear();
+        for &w in chunk {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        file.write_all(&bytes)?;
+    }
+    Ok(())
+}
+
+fn read_f32_vec(file: &mut File, count: usize) -> io::Result<Vec<f32>> {
+    let mut out = Vec::with_capacity(count);
+    let mut remaining = count;
+    let mut raw = vec![0u8; remaining.min(65_536) * 4];
+    while remaining > 0 {
+        let take = remaining.min(65_536);
+        let slice = &mut raw[..take * 4];
+        file.read_exact(slice)?;
+        for chunk in slice.chunks_exact(4) {
+            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        remaining -= take;
+    }
+    Ok(out)
 }
 
 fn split_pair_mut<'a>(
@@ -1037,7 +1115,7 @@ fn split_pair_mut<'a>(
     (&mut left[a.clone()], &mut right[..b.end - b.start])
 }
 
-pub fn sample_logits(logits: &[f32], temperature: f32, top_k: usize, rng: &mut Rng) -> u8 {
+pub fn sample_logits(logits: &[f32], temperature: f32, top_k: usize, rng: &mut Rng) -> u32 {
     if temperature <= 0.0 || top_k == 1 {
         let mut best_i = 0usize;
         let mut best_v = f32::NEG_INFINITY;
@@ -1047,7 +1125,7 @@ pub fn sample_logits(logits: &[f32], temperature: f32, top_k: usize, rng: &mut R
                 best_i = i;
             }
         }
-        return best_i as u8;
+        return best_i as u32;
     }
 
     let inv_temp = 1.0 / temperature;
@@ -1070,10 +1148,10 @@ pub fn sample_logits(logits: &[f32], temperature: f32, top_k: usize, rng: &mut R
     for (idx, &p) in probs.iter().enumerate() {
         cdf += p;
         if r <= cdf {
-            return cands[idx].0 as u8;
+            return cands[idx].0 as u32;
         }
     }
-    cands.last().unwrap().0 as u8
+    cands.last().unwrap().0 as u32
 }
 
 #[cfg(test)]
@@ -1099,11 +1177,37 @@ mod tests {
     }
 
     #[test]
+    fn test_vocab_over_256_and_u32_tokens() {
+        let mut cfg_32k = Config::dex_10m();
+        cfg_32k.vocab_size = 32_000;
+        cfg_32k.validate();
+        assert_eq!(cfg_32k.param_count(), 20_163_200);
+
+        let cfg = Config {
+            vocab_size: 512,
+            max_seq_len: 8,
+            n_layers: 1,
+            n_heads: 2,
+            d_model: 8,
+            d_ff: 16,
+        };
+        let mut dex = Dex::new(cfg, 11);
+        let tokens = [300u32, 412, 511, 256];
+        let targets = [412u32, 511, 256, 42];
+        let mut cache = Cache::new(cfg, tokens.len());
+        let loss = dex.forward_backward(&tokens, &targets, &mut cache);
+        assert!(loss.is_finite());
+        let mut rng = Rng::new(5);
+        let out = dex.generate(&tokens, 3, 0.8, 16, &mut rng);
+        assert_eq!(out.len(), 7);
+    }
+
+    #[test]
     fn test_gradient_check_finite_difference() {
         let cfg = tiny_cfg();
         let mut dex = Dex::new(cfg, 42);
-        let tokens = [1u8, 4, 2, 7, 3, 5];
-        let targets = [4u8, 2, 7, 3, 5, 9];
+        let tokens = [1u32, 4, 2, 7, 3, 5];
+        let targets = [4u32, 2, 7, 3, 5, 9];
         let mut cache = Cache::new(cfg, tokens.len());
 
         dex.zero_grad();
@@ -1152,7 +1256,7 @@ mod tests {
     fn test_kv_cache_matches_full_forward() {
         let cfg = tiny_cfg();
         let dex = Dex::new(cfg, 123);
-        let tokens = [3u8, 1, 14, 0, 5, 2];
+        let tokens = [3u32, 1, 14, 0, 5, 2];
         let mut cache = Cache::new(cfg, tokens.len());
         dex.forward(&tokens, &mut cache);
 
@@ -1177,8 +1281,8 @@ mod tests {
         let cfg = tiny_cfg();
         let mut dex = Dex::new(cfg, 7);
         let mut opt = AdamW::new(dex.num_params());
-        let tokens = [1u8, 2, 3, 4, 5, 6];
-        let targets = [2u8, 3, 4, 5, 6, 7];
+        let tokens = [1u32, 2, 3, 4, 5, 6];
+        let targets = [2u32, 3, 4, 5, 6, 7];
         let mut cache = Cache::new(cfg, tokens.len());
 
         let init_loss = dex.eval_loss(&tokens, &targets, &mut cache);
@@ -1197,14 +1301,70 @@ mod tests {
     #[test]
     fn test_checkpoint_roundtrip() {
         let cfg = tiny_cfg();
-        let dex = Dex::new(cfg, 99);
-        let path = Path::new("F:/dex/dex_test_ckpt.bin");
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let mut dex = Dex::new(cfg, 99);
+        let mut opt = AdamW::new(dex.num_params());
+        let tokens = [1u32, 2, 3, 4];
+        let targets = [2u32, 3, 4, 5];
+        let mut cache = Cache::new(cfg, tokens.len());
+
+        for _ in 0..5 {
+            dex.zero_grad();
+            dex.forward_backward(&tokens, &targets, &mut cache);
+            opt.step(&mut dex, 1e-2, 0.9, 0.95, 1e-8, 0.1, 1.0);
         }
-        dex.save(path).expect("save failed");
-        let loaded = Dex::load(path).expect("load failed");
-        let _ = std::fs::remove_file(path);
+
+        let path = std::env::temp_dir().join(format!("dex_test_ckpt_{}.bin", std::process::id()));
+        dex.save(&path, Some(&opt)).expect("save failed");
+        let (mut loaded, loaded_opt, loaded_step) = Dex::load(&path).expect("load failed");
+        let _ = std::fs::remove_file(&path);
+        let mut loaded_opt = loaded_opt.expect("missing optimizer state");
+
+        assert_eq!(dex.cfg, loaded.cfg);
+        assert_eq!(dex.params, loaded.params);
+        assert_eq!(loaded_step, 5);
+        assert_eq!(loaded_opt.step, 5);
+        assert_eq!(loaded_opt.m, opt.m);
+        assert_eq!(loaded_opt.v, opt.v);
+
+        dex.zero_grad();
+        let loss_a = dex.forward_backward(&tokens, &targets, &mut cache);
+        opt.step(&mut dex, 1e-2, 0.9, 0.95, 1e-8, 0.1, 1.0);
+
+        loaded.zero_grad();
+        let loss_b = loaded.forward_backward(&tokens, &targets, &mut cache);
+        loaded_opt.step(&mut loaded, 1e-2, 0.9, 0.95, 1e-8, 0.1, 1.0);
+
+        assert_eq!(loss_a, loss_b);
+        assert_eq!(dex.params, loaded.params);
+        assert_eq!(opt.m, loaded_opt.m);
+        assert_eq!(opt.v, loaded_opt.v);
+    }
+
+    #[test]
+    fn test_legacy_v1_checkpoint_load() {
+        let cfg = tiny_cfg();
+        let dex = Dex::new(cfg, 77);
+        let path = std::env::temp_dir().join(format!("dex_test_v1_{}.bin", std::process::id()));
+        {
+            let mut file = File::create(&path).unwrap();
+            file.write_all(CHECKPOINT_MAGIC_V1).unwrap();
+            for val in [
+                cfg.vocab_size as u64,
+                cfg.max_seq_len as u64,
+                cfg.n_layers as u64,
+                cfg.n_heads as u64,
+                cfg.d_model as u64,
+                cfg.d_ff as u64,
+                dex.params.len() as u64,
+            ] {
+                file.write_all(&val.to_le_bytes()).unwrap();
+            }
+            write_f32_slice(&mut file, &dex.params).unwrap();
+        }
+        let (loaded, opt, step) = Dex::load(&path).expect("v1 load failed");
+        let _ = std::fs::remove_file(&path);
+        assert!(opt.is_none());
+        assert_eq!(step, 0);
         assert_eq!(dex.cfg, loaded.cfg);
         assert_eq!(dex.params, loaded.params);
     }

@@ -1,11 +1,19 @@
 import argparse
 import math
 import struct
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional, Tuple
 
-CHECKPOINT_MAGIC = b"DEXGPT01"
+import numpy as np
+
+from tokenizer import BPETokenizer
+
+CHECKPOINT_MAGIC_V2 = b"DEXGPT02"
+CHECKPOINT_MAGIC_V1 = b"DEXGPT01"
+FLAG_HAS_OPTIMIZER = 1
 
 
 @dataclass
@@ -23,7 +31,7 @@ class DexConfig:
         return self.vocab_size * d + self.max_seq_len * d + self.n_layers * per_layer + 2 * d
 
     def validate(self) -> None:
-        assert 1 <= self.vocab_size <= 256
+        assert self.vocab_size > 0
         assert self.max_seq_len > 0 and self.n_layers > 0 and self.n_heads > 0
         assert self.d_model > 0 and self.d_model % self.n_heads == 0
         assert self.d_ff > 0
@@ -41,12 +49,24 @@ PRESETS = {
 }
 
 
-def build_config(args: argparse.Namespace) -> DexConfig:
+def resolve_seq_len(requested: Optional[int], max_seq_len: int) -> int:
+    seq_len = max_seq_len if requested is None else min(requested, max_seq_len)
+    if seq_len <= 0:
+        raise ValueError("--seq-len must be > 0")
+    return seq_len
+
+
+def build_config(args: argparse.Namespace, tok_vocab_size: Optional[int] = None) -> DexConfig:
     base = PRESETS[args.preset.lower()]
     d_model = args.d_model if args.d_model is not None else base.d_model
     d_ff = args.d_ff if args.d_ff is not None else (d_model * 4 if args.d_model is not None else base.d_ff)
+    vocab_size = base.vocab_size
+    if tok_vocab_size is not None:
+        vocab_size = tok_vocab_size
+    if args.vocab is not None:
+        vocab_size = args.vocab
     cfg = DexConfig(
-        vocab_size=args.vocab if args.vocab is not None else base.vocab_size,
+        vocab_size=vocab_size,
         max_seq_len=args.max_seq if args.max_seq is not None else base.max_seq_len,
         n_layers=args.layers if args.layers is not None else base.n_layers,
         n_heads=args.heads if args.heads is not None else base.n_heads,
@@ -64,6 +84,122 @@ def cosine_lr(step: int, total_steps: int, warmup: int, max_lr: float, min_lr: f
         return min_lr
     progress = (step - warmup) / max(1, total_steps - warmup)
     return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
+def is_token_file(path: Path) -> bool:
+    return path.suffix.lower() in (".u32", ".tokens")
+
+
+def open_dataset_memmap(
+    data_path: Path,
+    tokenizer: Optional[BPETokenizer] = None,
+) -> Tuple[np.memmap, Optional[Path]]:
+    if is_token_file(data_path):
+        size = data_path.stat().st_size
+        if size % 4 != 0:
+            raise ValueError(f"token file {data_path} size ({size}) is not divisible by 4")
+        return np.memmap(data_path, dtype="<u4", mode="r"), None
+
+    if tokenizer is not None:
+        tmp = Path(tempfile.gettempdir()) / f"dex_gpu_tokens_{data_path.stem}_{int(time.time() * 1000)}.u32"
+        n = tokenizer.encode_file_to_u32(data_path, tmp)
+        print(f"Stream-tokenized {data_path} -> {tmp} ({n:,} uint32 tokens)")
+        return np.memmap(tmp, dtype="<u4", mode="r"), tmp
+
+    return np.memmap(data_path, dtype=np.uint8, mode="r"), None
+
+
+def save_dex_bin_raw(
+    path: Path,
+    cfg: DexConfig,
+    params: np.ndarray,
+    step: int = 0,
+    opt_m: Optional[np.ndarray] = None,
+    opt_v: Optional[np.ndarray] = None,
+) -> None:
+    total = cfg.param_count()
+    if params.size != total:
+        raise ValueError(f"param count mismatch: {params.size} != {total}")
+    has_opt = opt_m is not None and opt_v is not None
+    if has_opt and (opt_m.size != total or opt_v.size != total):
+        raise ValueError("optimizer state size mismatch")
+
+    flags = FLAG_HAS_OPTIMIZER if has_opt else 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as f:
+        f.write(CHECKPOINT_MAGIC_V2)
+        f.write(struct.pack(
+            "<9Q",
+            cfg.vocab_size,
+            cfg.max_seq_len,
+            cfg.n_layers,
+            cfg.n_heads,
+            cfg.d_model,
+            cfg.d_ff,
+            total,
+            int(step),
+            flags,
+        ))
+        f.write(np.asarray(params, dtype="<f4").tobytes())
+        if has_opt:
+            f.write(np.asarray(opt_m, dtype="<f4").tobytes())
+            f.write(np.asarray(opt_v, dtype="<f4").tobytes())
+
+
+def load_dex_bin_raw(
+    path: Path,
+    load_optimizer: bool = True,
+) -> Tuple[DexConfig, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], int]:
+    with path.open("rb") as f:
+        magic = f.read(8)
+        if magic == CHECKPOINT_MAGIC_V2:
+            vocab_size, max_seq_len, n_layers, n_heads, d_model, d_ff, total, step, flags = struct.unpack(
+                "<9Q", f.read(72)
+            )
+        elif magic == CHECKPOINT_MAGIC_V1:
+            vocab_size, max_seq_len, n_layers, n_heads, d_model, d_ff, total = struct.unpack(
+                "<7Q", f.read(56)
+            )
+            step = 0
+            flags = 0
+        else:
+            raise ValueError(f"invalid magic header: {magic!r}")
+
+        cfg = DexConfig(vocab_size, max_seq_len, n_layers, n_heads, d_model, d_ff)
+        cfg.validate()
+        if total != cfg.param_count():
+            raise ValueError(f"param count mismatch: {total} != {cfg.param_count()}")
+
+        params = np.fromfile(f, dtype="<f4", count=total)
+        if params.size != total:
+            raise ValueError("truncated checkpoint params")
+
+        opt_m = None
+        opt_v = None
+        if load_optimizer and (flags & FLAG_HAS_OPTIMIZER) != 0:
+            opt_m = np.fromfile(f, dtype="<f4", count=total)
+            opt_v = np.fromfile(f, dtype="<f4", count=total)
+            if opt_m.size != total or opt_v.size != total:
+                raise ValueError("truncated checkpoint optimizer state")
+
+    return cfg, params, opt_m, opt_v, int(step)
+
+
+def _model_tensors(model):
+    tensors = [model.wte.weight, model.wpe.weight]
+    for block in model.blocks:
+        tensors.extend([
+            block.ln1.weight,
+            block.ln1.bias,
+            block.wqkv.weight,
+            block.wo.weight,
+            block.ln2.weight,
+            block.ln2.bias,
+            block.w1.weight,
+            block.w2.weight,
+        ])
+    tensors.extend([model.ln_f.weight, model.ln_f.bias])
+    return tensors
 
 
 def build_torch_model(cfg: DexConfig):
@@ -139,87 +275,102 @@ def build_torch_model(cfg: DexConfig):
     return DexNet(cfg)
 
 
-def save_dex_bin(model, path: Path) -> None:
+def save_dex_bin(model, path: Path, step: int = 0, optimizer=None) -> None:
     import torch
 
-    cfg = model.cfg
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tensors = [model.wte.weight, model.wpe.weight]
-    for block in model.blocks:
-        tensors.extend([
-            block.ln1.weight,
-            block.ln1.bias,
-            block.wqkv.weight,
-            block.wo.weight,
-            block.ln2.weight,
-            block.ln2.bias,
-            block.w1.weight,
-            block.w2.weight,
-        ])
-    tensors.extend([model.ln_f.weight, model.ln_f.bias])
+    tensors = _model_tensors(model)
     total = sum(t.numel() for t in tensors)
-    assert total == cfg.param_count(), f"param count mismatch: {total} != {cfg.param_count()}"
-    with path.open("wb") as f:
-        f.write(CHECKPOINT_MAGIC)
-        f.write(struct.pack(
-            "<7Q",
-            cfg.vocab_size,
-            cfg.max_seq_len,
-            cfg.n_layers,
-            cfg.n_heads,
-            cfg.d_model,
-            cfg.d_ff,
-            total,
-        ))
+    assert total == model.cfg.param_count(), f"param count mismatch: {total} != {model.cfg.param_count()}"
+
+    def flatten(items):
+        out = np.empty(total, dtype="<f4")
+        offset = 0
+        for arr in items:
+            n = arr.size
+            out[offset:offset + n] = arr.reshape(-1)
+            offset += n
+        return out
+
+    params_flat = flatten([
+        t.detach().to(dtype=torch.float32, device="cpu").contiguous().numpy()
+        for t in tensors
+    ])
+    opt_m = None
+    opt_v = None
+    if optimizer is not None:
+        m_parts = []
+        v_parts = []
         for t in tensors:
-            f.write(t.detach().to(dtype=torch.float32, device="cpu").contiguous().numpy().astype("<f4", copy=False).tobytes())
+            st = optimizer.state.get(t, {})
+            if "exp_avg" in st and "exp_avg_sq" in st:
+                m_parts.append(st["exp_avg"].detach().to(dtype=torch.float32, device="cpu").contiguous().numpy())
+                v_parts.append(st["exp_avg_sq"].detach().to(dtype=torch.float32, device="cpu").contiguous().numpy())
+            else:
+                zeros = np.zeros(t.shape, dtype="<f4")
+                m_parts.append(zeros)
+                v_parts.append(zeros)
+        opt_m = flatten(m_parts)
+        opt_v = flatten(v_parts)
+
+    save_dex_bin_raw(path, model.cfg, params_flat, step=step, opt_m=opt_m, opt_v=opt_v)
 
 
-def load_dex_bin(path: Path, device: str):
-    import numpy as np
+def load_dex_bin(path: Path, device: str, load_optimizer: bool = True):
     import torch
 
-    with path.open("rb") as f:
-        magic = f.read(8)
-        if magic != CHECKPOINT_MAGIC:
-            raise ValueError(f"invalid magic header: {magic!r}")
-        vocab_size, max_seq_len, n_layers, n_heads, d_model, d_ff, total = struct.unpack("<7Q", f.read(56))
-        cfg = DexConfig(vocab_size, max_seq_len, n_layers, n_heads, d_model, d_ff)
-        cfg.validate()
-        if total != cfg.param_count():
-            raise ValueError(f"param count mismatch: {total} != {cfg.param_count()}")
-        raw = np.frombuffer(f.read(total * 4), dtype="<f4").copy()
-
+    cfg, params_flat, opt_m, opt_v, step = load_dex_bin_raw(path, load_optimizer=load_optimizer)
     model = build_torch_model(cfg)
-    tensors = [model.wte.weight, model.wpe.weight]
-    for block in model.blocks:
-        tensors.extend([
-            block.ln1.weight,
-            block.ln1.bias,
-            block.wqkv.weight,
-            block.wo.weight,
-            block.ln2.weight,
-            block.ln2.bias,
-            block.w1.weight,
-            block.w2.weight,
-        ])
-    tensors.extend([model.ln_f.weight, model.ln_f.bias])
+    tensors = _model_tensors(model)
 
     offset = 0
     with torch.no_grad():
         for t in tensors:
             n = t.numel()
-            t.copy_(torch.from_numpy(raw[offset:offset + n].reshape(t.shape)))
+            t.copy_(torch.from_numpy(params_flat[offset:offset + n].reshape(t.shape).copy()))
             offset += n
-    return model.to(device)
+
+    model = model.to(device)
+    opt_state = None
+    if opt_m is not None and opt_v is not None:
+        opt_state = (opt_m, opt_v, step)
+    return model, opt_state, step
 
 
-def sample_text(model, prompt: str, max_new_tokens: int, temp: float, top_k: int, device: str) -> str:
+def restore_optimizer_state(optimizer, model, opt_state) -> None:
+    import torch
+
+    opt_m, opt_v, step = opt_state
+    tensors = _model_tensors(model)
+    offset = 0
+    for t in tensors:
+        n = t.numel()
+        m_arr = opt_m[offset:offset + n].reshape(t.shape).copy()
+        v_arr = opt_v[offset:offset + n].reshape(t.shape).copy()
+        optimizer.state[t] = {
+            "step": torch.tensor(float(step), dtype=torch.float32),
+            "exp_avg": torch.from_numpy(m_arr).to(device=t.device, dtype=t.dtype),
+            "exp_avg_sq": torch.from_numpy(v_arr).to(device=t.device, dtype=t.dtype),
+        }
+        offset += n
+
+
+def sample_text(
+    model,
+    prompt: str,
+    max_new_tokens: int,
+    temp: float,
+    top_k: int,
+    device: str,
+    tokenizer: Optional[BPETokenizer] = None,
+) -> str:
     import torch
     import torch.nn.functional as F
 
     model.eval()
-    tokens = list(prompt.encode("utf-8")) or [10]
+    if tokenizer is not None:
+        tokens = tokenizer.encode(prompt) or [10]
+    else:
+        tokens = list(prompt.encode("utf-8")) or [10]
     idx = torch.tensor([tokens], dtype=torch.long, device=device)
     with torch.no_grad():
         for _ in range(max_new_tokens):
@@ -237,16 +388,31 @@ def sample_text(model, prompt: str, max_new_tokens: int, temp: float, top_k: int
                 nxt = torch.multinomial(probs, num_samples=1)
             idx = torch.cat([idx, nxt], dim=1)
     model.train()
-    return bytes(idx[0].tolist()).decode("utf-8", errors="replace")
+    ids = idx[0].tolist()
+    if tokenizer is not None:
+        return tokenizer.decode(ids, skip_special_tokens=True)
+    return bytes(i for i in ids if i < 256).decode("utf-8", errors="replace")
 
 
 def cmd_presets() -> None:
+    print("Presets (byte-level vocab=256; pass --tokenizer or --vocab 32000 for BPE):")
     for name, c in PRESETS.items():
         if name == "350m":
             continue
         p = c.param_count()
         ram_mb = (p * 16.0) / (1024.0 * 1024.0)
         print(f"{name:5s} | {p:13d} ({p/1e6:7.2f}M) | L={c.n_layers:2d} H={c.n_heads:2d} D={c.d_model:4d} FF={c.d_ff:4d} T={c.max_seq_len:4d} | fp32_state={ram_mb:7.1f} MB")
+
+
+def cmd_tokenize(args: argparse.Namespace) -> None:
+    tok = BPETokenizer.load(Path(args.tokenizer))
+    n = tok.encode_file_to_u32(
+        Path(args.data),
+        Path(args.out),
+        add_bos=args.add_bos,
+        add_eos=args.add_eos,
+    )
+    print(f"Encoded {args.data} -> {args.out} ({n:,} uint32 tokens, vocab_size={tok.vocab_size})")
 
 
 def cmd_train(args: argparse.Namespace) -> None:
@@ -256,105 +422,138 @@ def cmd_train(args: argparse.Namespace) -> None:
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    torch.manual_seed(args.seed)
-    raw = Path(args.data).read_bytes()
-    data = torch.tensor(list(raw), dtype=torch.long)
-    split = max(args.seq_len + 2, (len(data) * 9) // 10)
-    if len(data) - split > args.seq_len + 1:
-        train_data, val_data = data[:split], data[split:]
-    else:
-        train_data, val_data = data, data
+    tokenizer = BPETokenizer.load(Path(args.tokenizer)) if args.tokenizer else None
 
     if args.resume:
-        model = load_dex_bin(Path(args.resume), device)
-        print(f"Resumed weights from {args.resume}")
+        model, opt_state, start_step = load_dex_bin(Path(args.resume), device, load_optimizer=True)
+        if opt_state is not None:
+            print(f"Resumed weights + AdamW state from {args.resume} at step {start_step}")
+        else:
+            print(f"Resumed weights from {args.resume} at step {start_step} (no optimizer state in checkpoint)")
     else:
-        cfg = build_config(args)
+        cfg = build_config(args, tokenizer.vocab_size if tokenizer is not None else None)
+        torch.manual_seed(args.seed)
         model = build_torch_model(cfg).to(device)
+        opt_state = None
+        start_step = 0
+
     cfg = model.cfg
-    seq_len = min(args.seq_len, cfg.max_seq_len)
+    if tokenizer is not None and tokenizer.vocab_size != cfg.vocab_size:
+        raise ValueError(f"tokenizer vocab_size ({tokenizer.vocab_size}) != model vocab_size ({cfg.vocab_size})")
 
-    decay = [p for n, p in model.named_parameters() if p.dim() >= 2]
-    nodecay = [p for n, p in model.named_parameters() if p.dim() < 2]
-    optimizer = torch.optim.AdamW(
-        [{"params": decay, "weight_decay": args.weight_decay}, {"params": nodecay, "weight_decay": 0.0}],
-        lr=args.lr,
-        betas=(0.9, 0.95),
-        eps=1e-8,
-    )
+    seq_len = resolve_seq_len(args.seq_len, cfg.max_seq_len)
+    torch.manual_seed(args.seed + start_step)
 
-    use_amp = device == "cuda" and not args.no_amp
-    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
-    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
+    data_mmap, temp_u32 = open_dataset_memmap(Path(args.data), tokenizer)
+    try:
+        n_tokens = int(data_mmap.shape[0])
+        if n_tokens <= seq_len + 1:
+            raise ValueError(f"dataset too short ({n_tokens} tokens) for seq_len={seq_len}")
 
-    print("=== Dex Cloud GPU Trainer (DEXGPT01) ===")
-    print(f"Device: {device} | AMP: {amp_dtype if use_amp else 'fp32'}")
-    print(f"Config: L={cfg.n_layers} H={cfg.n_heads} D={cfg.d_model} FF={cfg.d_ff} V={cfg.vocab_size} T={cfg.max_seq_len}")
-    print(f"Parameters: {cfg.param_count():,} ({cfg.param_count()/1e6:.3f}M)")
-    print(f"Dataset: {args.data} ({len(data):,} bytes; train={len(train_data):,}, val={len(val_data):,})")
+        split = max(seq_len + 2, (n_tokens * 9) // 10)
+        if n_tokens - split > seq_len + 1:
+            train_lo, train_hi, val_lo, val_hi = 0, split, split, n_tokens
+        else:
+            train_lo, train_hi, val_lo, val_hi = 0, n_tokens, 0, n_tokens
 
-    def get_batch(buf):
-        starts = torch.randint(0, len(buf) - seq_len - 1, (args.batch,))
-        x = torch.stack([buf[i:i + seq_len] for i in starts]).to(device)
-        y = torch.stack([buf[i + 1:i + seq_len + 1] for i in starts]).to(device)
-        return x, y
+        decay = [p for _, p in model.named_parameters() if p.dim() >= 2]
+        nodecay = [p for _, p in model.named_parameters() if p.dim() < 2]
+        optimizer = torch.optim.AdamW(
+            [{"params": decay, "weight_decay": args.weight_decay}, {"params": nodecay, "weight_decay": 0.0}],
+            lr=args.lr,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+        )
+        if opt_state is not None:
+            restore_optimizer_state(optimizer, model, opt_state)
 
-    @torch.no_grad()
-    def eval_loss():
-        model.eval()
-        total = 0.0
-        for _ in range(args.eval_batches):
-            x, y = get_batch(val_data)
-            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
-                _, loss = model(x, y)
-            total += loss.item()
-        model.train()
-        return total / args.eval_batches
+        use_amp = device == "cuda" and not args.no_amp
+        amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+        scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
+        total_steps = start_step + args.steps
 
-    print(f"step    0 | val_loss={eval_loss():.4f} (random byte baseline ~ {math.log(cfg.vocab_size):.4f})")
-    t0 = time.time()
-    out_path = Path(args.out)
+        print("=== Dex Cloud GPU Trainer (DEXGPT02) ===")
+        print(f"Device: {device} | AMP: {amp_dtype if use_amp else 'fp32'}")
+        print(f"Config: L={cfg.n_layers} H={cfg.n_heads} D={cfg.d_model} FF={cfg.d_ff} V={cfg.vocab_size} T={cfg.max_seq_len}")
+        print(f"Parameters: {cfg.param_count():,} ({cfg.param_count()/1e6:.3f}M)")
+        print(f"Dataset (memmap): {args.data} ({n_tokens:,} tokens; train={train_hi-train_lo:,}, val={val_hi-val_lo:,})")
+        print(f"Training: steps={start_step+1}..={total_steps} (+{args.steps}) batch={args.batch} seq_len={seq_len} grad_accum={args.grad_accum}")
 
-    for step in range(1, args.steps + 1):
-        ts = time.time()
-        lr = cosine_lr(step - 1, args.steps, args.warmup, args.lr, args.min_lr)
-        for pg in optimizer.param_groups:
-            pg["lr"] = lr
+        def get_batch(lo: int, hi: int):
+            starts = np.random.randint(lo, hi - seq_len - 1, size=args.batch)
+            x_np = np.stack([data_mmap[i:i + seq_len] for i in starts]).astype(np.int64, copy=False)
+            y_np = np.stack([data_mmap[i + 1:i + seq_len + 1] for i in starts]).astype(np.int64, copy=False)
+            return torch.from_numpy(x_np).to(device), torch.from_numpy(y_np).to(device)
 
-        optimizer.zero_grad(set_to_none=True)
-        loss_acc = 0.0
-        for _ in range(args.grad_accum):
-            x, y = get_batch(train_data)
-            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
-                _, loss = model(x, y)
-                scaled = loss / args.grad_accum
-            scaler.scale(scaled).backward()
-            loss_acc += loss.item() / args.grad_accum
+        @torch.no_grad()
+        def eval_loss():
+            model.eval()
+            total = 0.0
+            for _ in range(args.eval_batches):
+                x, y = get_batch(val_lo, val_hi)
+                with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
+                    _, loss = model(x, y)
+                total += loss.item()
+            model.train()
+            return total / args.eval_batches
 
-        scaler.unscale_(optimizer)
-        gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm).item()
-        scaler.step(optimizer)
-        scaler.update()
+        np.random.seed(args.seed + start_step)
+        print(f"step {start_step:4d} | val_loss={eval_loss():.4f} (random baseline ~ {math.log(cfg.vocab_size):.4f})")
+        t0 = time.time()
+        out_path = Path(args.out)
 
-        ms = (time.time() - ts) * 1000.0
-        tok_s = (args.batch * seq_len * args.grad_accum) / max(1e-6, ms / 1000.0)
-        if step == 1 or step % args.eval_every == 0 or step == args.steps:
-            print(f"step {step:4d} | train_loss={loss_acc:.4f} | val_loss={eval_loss():.4f} | gnorm={gnorm:.3f} | lr={lr:.2e} | {ms:.0f}ms ({tok_s:.0f} tok/s)")
-        elif step % max(1, args.eval_every // 5) == 0:
-            print(f"step {step:4d} | train_loss={loss_acc:.4f} | gnorm={gnorm:.3f} | lr={lr:.2e} | {ms:.0f}ms ({tok_s:.0f} tok/s)")
+        for step in range(start_step + 1, total_steps + 1):
+            ts = time.time()
+            lr = cosine_lr(step - 1, total_steps, args.warmup, args.lr, args.min_lr)
+            for pg in optimizer.param_groups:
+                pg["lr"] = lr
 
-        if args.save_every > 0 and step % args.save_every == 0 and step < args.steps:
-            save_dex_bin(model, out_path)
-            print(f"Saved intermediate checkpoint to {out_path}")
+            optimizer.zero_grad(set_to_none=True)
+            loss_acc = 0.0
+            for _ in range(args.grad_accum):
+                x, y = get_batch(train_lo, train_hi)
+                with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
+                    _, loss = model(x, y)
+                    scaled = loss / args.grad_accum
+                scaler.scale(scaled).backward()
+                loss_acc += loss.item() / args.grad_accum
 
-    print(f"Training finished in {time.time() - t0:.1f}s.")
-    save_dex_bin(model, out_path)
-    print(f"Saved DEXGPT01 checkpoint to {out_path} ({out_path.stat().st_size / (1024*1024):.2f} MB)")
+            scaler.unscale_(optimizer)
+            gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm).item()
+            scaler.step(optimizer)
+            scaler.update()
 
-    if args.gen_tokens > 0:
-        print(f"--- Dex sample ---")
-        print(sample_text(model, args.prompt, args.gen_tokens, args.temp, args.top_k, device))
-        print("------------------")
+            ms = (time.time() - ts) * 1000.0
+            tok_s = (args.batch * seq_len * args.grad_accum) / max(1e-6, ms / 1000.0)
+            if step == start_step + 1 or step % args.eval_every == 0 or step == total_steps:
+                print(f"step {step:4d} | train_loss={loss_acc:.4f} | val_loss={eval_loss():.4f} | gnorm={gnorm:.3f} | lr={lr:.2e} | {ms:.0f}ms ({tok_s:.0f} tok/s)")
+            elif step % max(1, args.eval_every // 5) == 0:
+                print(f"step {step:4d} | train_loss={loss_acc:.4f} | gnorm={gnorm:.3f} | lr={lr:.2e} | {ms:.0f}ms ({tok_s:.0f} tok/s)")
+
+            if args.save_every > 0 and step % args.save_every == 0 and step < total_steps:
+                save_dex_bin(model, out_path, step=step, optimizer=None if args.weights_only else optimizer)
+                print(f"Saved intermediate checkpoint to {out_path}")
+
+        print(f"Training finished in {time.time() - t0:.1f}s.")
+        save_dex_bin(model, out_path, step=total_steps, optimizer=None if args.weights_only else optimizer)
+        print(
+            f"Saved DEXGPT02 checkpoint to {out_path} "
+            f"({out_path.stat().st_size / (1024*1024):.2f} MB, step={total_steps}, optimizer={not args.weights_only})"
+        )
+
+        if args.gen_tokens > 0:
+            print("--- Dex sample ---")
+            print(sample_text(model, args.prompt, args.gen_tokens, args.temp, args.top_k, device, tokenizer))
+            print("------------------")
+    finally:
+        if getattr(data_mmap, "_mmap", None) is not None:
+            data_mmap._mmap.close()
+        del data_mmap
+        if temp_u32 is not None and temp_u32.exists():
+            try:
+                temp_u32.unlink()
+            except OSError:
+                pass
 
 
 def cmd_generate(args: argparse.Namespace) -> None:
@@ -363,9 +562,12 @@ def cmd_generate(args: argparse.Namespace) -> None:
     device = args.device
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = load_dex_bin(Path(args.model), device)
-    print(f"Loaded {args.model} ({model.cfg.param_count()/1e6:.3f}M params) on {device}")
-    print(sample_text(model, args.prompt, args.tokens, args.temp, args.top_k, device))
+    tokenizer = BPETokenizer.load(Path(args.tokenizer)) if args.tokenizer else None
+    model, _, step = load_dex_bin(Path(args.model), device, load_optimizer=False)
+    if tokenizer is not None and tokenizer.vocab_size != model.cfg.vocab_size:
+        raise ValueError(f"tokenizer vocab_size ({tokenizer.vocab_size}) != model vocab_size ({model.cfg.vocab_size})")
+    print(f"Loaded {args.model} ({model.cfg.param_count()/1e6:.3f}M params, vocab={model.cfg.vocab_size}, step={step}) on {device}")
+    print(sample_text(model, args.prompt, args.tokens, args.temp, args.top_k, device, tokenizer))
 
 
 def main() -> None:
@@ -373,10 +575,18 @@ def main() -> None:
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("presets")
 
+    tk = sub.add_parser("tokenize")
+    tk.add_argument("--tokenizer", required=True)
+    tk.add_argument("--data", required=True)
+    tk.add_argument("--out", required=True)
+    tk.add_argument("--add-bos", action="store_true")
+    tk.add_argument("--add-eos", action="store_true")
+
     tr = sub.add_parser("train")
     tr.add_argument("--data", required=True)
-    tr.add_argument("--out", default="dex_model.bin")
+    tr.add_argument("--out", default="dex_10m.bin")
     tr.add_argument("--resume", default=None)
+    tr.add_argument("--tokenizer", default=None)
     tr.add_argument("--preset", default="10m")
     tr.add_argument("--layers", type=int, default=None)
     tr.add_argument("--heads", type=int, default=None)
@@ -386,7 +596,7 @@ def main() -> None:
     tr.add_argument("--vocab", type=int, default=None)
     tr.add_argument("--steps", type=int, default=500)
     tr.add_argument("--batch", type=int, default=16)
-    tr.add_argument("--seq-len", type=int, default=256)
+    tr.add_argument("--seq-len", type=int, default=None)
     tr.add_argument("--grad-accum", type=int, default=1)
     tr.add_argument("--lr", type=float, default=6e-4)
     tr.add_argument("--min-lr", type=float, default=6e-5)
@@ -396,6 +606,7 @@ def main() -> None:
     tr.add_argument("--eval-every", type=int, default=50)
     tr.add_argument("--eval-batches", type=int, default=10)
     tr.add_argument("--save-every", type=int, default=0)
+    tr.add_argument("--weights-only", action="store_true")
     tr.add_argument("--gen-tokens", type=int, default=200)
     tr.add_argument("--prompt", default="First Citizen:\n")
     tr.add_argument("--temp", type=float, default=0.85)
@@ -406,6 +617,7 @@ def main() -> None:
 
     gen = sub.add_parser("generate")
     gen.add_argument("--model", required=True)
+    gen.add_argument("--tokenizer", default=None)
     gen.add_argument("--prompt", default="First Citizen:\n")
     gen.add_argument("--tokens", type=int, default=200)
     gen.add_argument("--temp", type=float, default=0.85)
@@ -415,6 +627,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.cmd == "presets":
         cmd_presets()
+    elif args.cmd == "tokenize":
+        cmd_tokenize(args)
     elif args.cmd == "train":
         cmd_train(args)
     elif args.cmd == "generate":
