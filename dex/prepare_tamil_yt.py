@@ -12,7 +12,9 @@ AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".opus", ".ogg", ".webm", ".flac", ".aac",
 TIMESTAMP_RE = re.compile(r"^\d{2}:\d{2}:\d{2}\.\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}\.\d{3}")
 SHORT_TS_RE = re.compile(r"^\d{2}:\d{2}\.\d{3}\s*-->\s*\d{2}:\d{2}\.\d{3}")
 TAG_RE = re.compile(r"<[^>]+>")
-BRACKET_NOISE_RE = re.compile(r"\[(?:music|applause|laughter|silence|cheering|இசை|கைதட்டல்)[^\]]*\]", re.IGNORECASE)
+BRACKET_NOISE_RE = re.compile(r"\[[^\]]{1,40}\]")
+SPEAKER_MARK_RE = re.compile(r">{2,}")
+ZERO_WIDTH_RE = re.compile(r"[\u200b\ufeff]")
 URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 MULTISPACE_RE = re.compile(r"[ \t]+")
 MULTINEWLINE_RE = re.compile(r"\n{3,}")
@@ -54,6 +56,8 @@ def _is_garbled_script_line(line: str) -> bool:
 
 
 def _clean_line_loops(line: str) -> str:
+    if not any(ch.isalnum() or (0x0B80 <= ord(ch) <= 0x0BFF) for ch in line):
+        return ""
     if _has_word_loop(line) or _is_garbled_script_line(line):
         return ""
     kept_words: List[str] = []
@@ -67,9 +71,11 @@ def _clean_line_loops(line: str) -> str:
 def normalize_tamil_text(text: str) -> str:
     text = html.unescape(text)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = ZERO_WIDTH_RE.sub("", text)
     text = unicodedata.normalize("NFC", text)
     text = TAG_RE.sub("", text)
-    text = BRACKET_NOISE_RE.sub("", text)
+    text = BRACKET_NOISE_RE.sub(" ", text)
+    text = SPEAKER_MARK_RE.sub(" ", text)
     text = URL_RE.sub("", text)
 
     cleaned_lines: List[str] = []
@@ -173,8 +179,10 @@ def clean_vtt_content(vtt_text: str) -> str:
             continue
 
         s = html.unescape(s)
+        s = ZERO_WIDTH_RE.sub("", s)
         s = TAG_RE.sub("", s)
-        s = BRACKET_NOISE_RE.sub("", s)
+        s = BRACKET_NOISE_RE.sub(" ", s)
+        s = SPEAKER_MARK_RE.sub(" ", s)
         s = URL_RE.sub("", s)
         s = unicodedata.normalize("NFC", s)
         s = MULTISPACE_RE.sub(" ", s).strip()
