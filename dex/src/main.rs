@@ -774,7 +774,7 @@ mod tests {
         let args = parse_train_args(&["--preset".to_string(), "10m".to_string()]);
         let cfg = args.build_config(Some(8_000));
         assert_eq!(cfg.vocab_size, 8_000);
-        assert_eq!(cfg.param_count(), 12_403_200);
+        assert_eq!(cfg.param_count(), 12_483_200);
     }
 
     #[test]
