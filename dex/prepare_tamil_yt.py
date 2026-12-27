@@ -211,9 +211,16 @@ def write_splits(
     delimiter: str = "<EOS>",
     min_chars: int = 100,
     seed: int = 42,
+    join_lines: bool = False,
 ) -> Tuple[int, int, int, int]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    kept = [d for d in (normalize_tamil_text(x) for x in docs) if len(d) >= min_chars]
+    kept = []
+    for x in docs:
+        d = normalize_tamil_text(x)
+        if join_lines and d:
+            d = MULTISPACE_RE.sub(" ", d.replace("\n", " ")).strip()
+        if len(d) >= min_chars:
+            kept.append(d)
     if not kept:
         raise ValueError("no cleaned transcripts remained after filtering")
 
@@ -829,6 +836,7 @@ def cmd_clean_vtt(args: argparse.Namespace) -> None:
         delimiter=args.delimiter,
         min_chars=args.min_chars,
         seed=args.seed,
+        join_lines=args.join_lines,
     )
 
 
@@ -845,6 +853,7 @@ def cmd_pack_txt(args: argparse.Namespace) -> None:
         delimiter=args.delimiter,
         min_chars=args.min_chars,
         seed=args.seed,
+        join_lines=args.join_lines,
     )
 
 
@@ -886,6 +895,7 @@ def main() -> None:
     vtt.add_argument("--delimiter", default="<EOS>")
     vtt.add_argument("--min-chars", type=int, default=100)
     vtt.add_argument("--seed", type=int, default=42)
+    vtt.add_argument("--join-lines", action="store_true")
 
     pk = sub.add_parser("pack-txt")
     pk.add_argument("--txt-dir", required=True)
@@ -894,6 +904,7 @@ def main() -> None:
     pk.add_argument("--delimiter", default="<EOS>")
     pk.add_argument("--min-chars", type=int, default=100)
     pk.add_argument("--seed", type=int, default=42)
+    pk.add_argument("--join-lines", action="store_true")
 
     args = parser.parse_args()
     if args.cmd == "transcribe":
