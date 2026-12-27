@@ -611,6 +611,97 @@ def cmd_generate(args: argparse.Namespace) -> None:
     print(sample_text(model, args.prompt, args.tokens, args.temp, args.top_k, device, tokenizer, skip_special_tokens=not args.show_specials))
 
 
+def generate_reply_ids(
+    model,
+    prompt_ids: list,
+    max_new_tokens: int,
+    temp: float,
+    top_k: int,
+    device: str,
+    stop_id: Optional[int] = None,
+) -> list:
+    import torch
+    import torch.nn.functional as F
+
+    model.eval()
+    idx = torch.tensor([prompt_ids or [10]], dtype=torch.long, device=device)
+    new_ids = []
+    with torch.no_grad():
+        for _ in range(max_new_tokens):
+            ctx = idx[:, -model.cfg.max_seq_len:]
+            logits, _ = model(ctx)
+            last = logits[:, -1, :]
+            if temp <= 0.0 or top_k == 1:
+                nxt = torch.argmax(last, dim=-1, keepdim=True)
+            else:
+                scaled = last / temp
+                if 0 < top_k < scaled.size(-1):
+                    vals, _ = torch.topk(scaled, top_k)
+                    scaled[scaled < vals[:, [-1]]] = float("-inf")
+                probs = F.softmax(scaled, dim=-1)
+                nxt = torch.multinomial(probs, num_samples=1)
+            tok_id = int(nxt.item())
+            if stop_id is not None and tok_id == stop_id:
+                break
+            new_ids.append(tok_id)
+            idx = torch.cat([idx, nxt], dim=1)
+    return new_ids
+
+
+def cmd_chat(args: argparse.Namespace) -> None:
+    import torch
+
+    device = args.device
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    tokenizer = BPETokenizer.load(Path(args.tokenizer)) if args.tokenizer else None
+    model, _, step = load_dex_bin(Path(args.model), device, load_optimizer=False)
+    if tokenizer is not None and tokenizer.vocab_size != model.cfg.vocab_size:
+        raise ValueError(f"tokenizer vocab_size ({tokenizer.vocab_size}) != model vocab_size ({model.cfg.vocab_size})")
+
+    eos_id = tokenizer.special_to_id.get("<EOS>") if tokenizer is not None else None
+    mode = "raw completion" if args.raw else "chat (User:/Dex:)"
+    print(f"Loaded {args.model} ({model.cfg.param_count()/1e6:.3f}M params, step={step}) on {device} | mode={mode}")
+    print("Type 'exit' or 'quit' to stop, 'reset' to clear history.")
+
+    history = ""
+    while True:
+        try:
+            user = input("\nYou > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not user:
+            continue
+        if user.lower() in ("exit", "quit"):
+            break
+        if user.lower() == "reset":
+            history = ""
+            print("(history cleared)")
+            continue
+
+        if args.raw:
+            prompt_text = user
+        else:
+            prompt_text = f"{history}User: {user}\nDex:"
+
+        prompt_ids = tokenizer.encode(prompt_text) if tokenizer is not None else list(prompt_text.encode("utf-8"))
+        max_ctx = max(1, model.cfg.max_seq_len - 1)
+        prompt_ids = prompt_ids[-max_ctx:]
+        reply_ids = generate_reply_ids(model, prompt_ids, args.tokens, args.temp, args.top_k, device, stop_id=eos_id)
+        reply = (
+            tokenizer.decode(reply_ids, skip_special_tokens=True)
+            if tokenizer is not None
+            else bytes(i for i in reply_ids if i < 256).decode("utf-8", errors="replace")
+        )
+        if not args.raw and "\nUser:" in reply:
+            reply = reply.split("\nUser:", 1)[0]
+        reply = reply.strip()
+        print(f"Dex > {reply}")
+        if not args.raw:
+            history = f"{history}User: {user}\nDex: {reply}\n"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="dex_gpu.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -668,6 +759,15 @@ def main() -> None:
     gen.add_argument("--show-specials", action="store_true")
     gen.add_argument("--device", default="auto")
 
+    ch = sub.add_parser("chat")
+    ch.add_argument("--model", required=True)
+    ch.add_argument("--tokenizer", default=None)
+    ch.add_argument("--tokens", type=int, default=160)
+    ch.add_argument("--temp", type=float, default=0.8)
+    ch.add_argument("--top-k", type=int, default=40)
+    ch.add_argument("--raw", action="store_true")
+    ch.add_argument("--device", default="auto")
+
     args = parser.parse_args()
     if args.cmd == "presets":
         cmd_presets()
@@ -677,6 +777,8 @@ def main() -> None:
         cmd_train(args)
     elif args.cmd == "generate":
         cmd_generate(args)
+    elif args.cmd == "chat":
+        cmd_chat(args)
 
 
 if __name__ == "__main__":
